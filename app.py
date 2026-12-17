@@ -97,7 +97,7 @@ NIVEAUX = {
     "alaves": 1630, "elche": 1610, "levante": 1600, "oviedo": 1590, "deportivo": 1560,
     "deportivo la corogne": 1560, "la corogne": 1560,
     # Italie
-    "inter": 1880, "inter milan": 1880, "naples": 1820, "napoli": 1820, "milan": 1800, "ac milan": 1800,
+    "inter": 1880, "inter milan": 1880, "internazionale": 1880, "ac milan": 1800, "naples": 1820, "napoli": 1820, "milan": 1800, "ac milan": 1800,
     "juventus": 1800, "juve": 1800, "atalanta": 1780, "roma": 1770, "as rome": 1770, "rome": 1770,
     "lazio": 1720, "lazio rome": 1720, "como": 1730, "bologne": 1730, "bologna": 1730,
     "fiorentina": 1690, "torino": 1660, "udinese": 1650, "genoa": 1640, "sassuolo": 1640,
@@ -576,8 +576,33 @@ def ressemble_compet(l: str) -> bool:
         k in b for k in ("coupe", "ligue", "liga", "league", "cup", "serie", "division", "championnat"))
 
 
+def separer_equipes(l: str) -> tuple[str, str] | None:
+    """« Istra 1961-NK Osijek » ou « Nice - Toulouse » → (dom, ext)."""
+    if not l or "%" in l or "n°" in l.lower() or ":" in l or len(l) > 70:
+        return None
+    if RE_COTE.search(l) or RE_DATE_HEURE.search(l):
+        return None
+    parts = RE_SEP.split(l, maxsplit=1)
+    if len(parts) == 2:
+        d, e = nettoyer_equipe(parts[0]), nettoyer_equipe(parts[1])
+        return (d, e) if equipe_valide(d) and equipe_valide(e) else None
+    tirets = [i for i, c in enumerate(l) if c in "-–"]
+    meilleurs = []
+    for i in tirets:
+        d, e = l[:i].strip(), l[i + 1:].strip()
+        if not (equipe_valide(d) and equipe_valide(e)) or len(d) < 2 or len(e) < 2:
+            continue
+        connus = niveau_equipe(d)[1] + niveau_equipe(e)[1]
+        meilleurs.append((connus, -abs(len(d) - len(e)), d, e))
+    if not meilleurs:
+        return None
+    _, _, d, e = max(meilleurs)
+    return d, e
+
+
 def lire_matchs_fdj(texte: str, ref: dt.datetime | None = None) -> list[dict]:
-    """Lit les matchs 1N2 (équipes, compétition, date, heure, cotes) dans la page football FDJ."""
+    """Page football FDJ : « Equipe A-Equipe B / D1 Croatie / N°395 1/N/2 I Fin de valid. 18/12 17h55 /
+    Afficher / 1 / 1,88 / N / 3,35 / 2 / 3,05 / 75% / 19% / 6% »."""
     ref = ref or maintenant()
     lignes = [re.sub(r"\s+", " ", l).strip() for l in texte.split("\n")]
     lignes = [l for l in lignes if l]
@@ -592,37 +617,40 @@ def lire_matchs_fdj(texte: str, ref: dt.datetime | None = None) -> list[dict]:
         cotes = [lire_nombre(x) for x in mc.groups()]
         dom = ext = comp = None
         jour_m, heure = None, None
-        for j in range(i - 1, max(-1, i - 9), -1):
+        for j in range(i - 1, max(-1, i - 10), -1):
             l = lignes[j]
+            if RE_COTES_FDJ.match(" ".join(lignes[j:j + 6])):
+                break
             if dom is None:
-                d = decomposer_ligne(l)
-                if d and not d.get("cotes"):
-                    dom, ext = d["dom"], d["ext"]
-                    if d.get("heure"):
-                        heure = d["heure"]
+                eq = separer_equipes(l)
+                if eq:
+                    dom, ext = eq
                     continue
             mdh = RE_DATE_HEURE.search(l)
             if mdh and jour_m is None and "/" in l:
-                avant = l[:mdh.start()].strip(" -•|")
-                if comp is None and dom is not None and avant and ressemble_compet(avant):
-                    comp = avant
                 try:
                     jour_m = dt.date(ref.year, int(mdh.group(2)), int(mdh.group(1)))
                     if jour_m < ref.date() - dt.timedelta(days=180):
                         jour_m = jour_m.replace(year=ref.year + 1)
                 except ValueError:
                     jour_m = None
-                if mdh.group(3) and heure is None:
+                if mdh.group(3):
                     heure = (int(mdh.group(3)), int(mdh.group(4)))
+                avant = l[:mdh.start()].strip(" -•|")
+                if comp is None and avant and ressemble_compet(avant):
+                    comp = avant
                 continue
-            mh = RE_HEURE_SEULE.match(l)
-            if mh and heure is None:
-                heure = (int(mh.group(1)), int(mh.group(2)))
-                continue
-            if comp is None and dom is not None and ressemble_compet(l):
+            if comp is None and ressemble_compet(l):
                 comp = l.split("•")[0].strip()
-            if RE_COTES_FDJ.match(" ".join(lignes[j:j + 6])) and j < i:
-                break
+        # long de la zone des cotes, puis répartition « 75% 19% 6% »
+        long, k = 0, i
+        while k < len(lignes) and long < mc.end():
+            long += len(lignes[k]) + 1
+            k += 1
+        rep = []
+        while k < len(lignes) and len(rep) < 3 and re.fullmatch(r"\d{1,3}\s*%", lignes[k]):
+            rep.append(float(lignes[k].rstrip("% ")))
+            k += 1
         if dom and all(c and c > 1.0 for c in cotes):
             comp = comp or "Autres compétitions"
             jour_m = jour_m or ref.date()
@@ -630,32 +658,98 @@ def lire_matchs_fdj(texte: str, ref: dt.datetime | None = None) -> list[dict]:
             if cle not in vus:
                 vus.add(cle)
                 matchs.append({"dom": dom, "ext": ext, "comp": comp, "pays": pays_de(comp), "cotes": cotes,
-                               "date": jour_m.isoformat(),
-                               "heure": f"{heure[0]:02d}h{heure[1]:02d}" if heure else None})
-        # avancer après les cotes
-        long, k = 0, i
-        while k < len(lignes) and long < mc.end():
-            long += len(lignes[k]) + 1
-            k += 1
+                               "repartition": rep if len(rep) == 3 and sum(rep) > 0 else None,
+                               "date": jour_m.isoformat(), "source": "FDJ",
+                               "heure": f"avant {heure[0]}h{heure[1]:02d}" if heure else None})
         i = max(k, i + 1)
     return matchs
 
 
+# Grands championnats (calendrier public ESPN) : code ESPN → (nom affiché, pays)
+GRANDS_CHAMPIONNATS = {
+    "uefa.champions": ("Ligue des champions", "Europe"),
+    "fra.1": ("Ligue 1", "France"),
+    "esp.1": ("Liga", "Espagne"),
+    "eng.1": ("Premier League", "Angleterre"),
+    "ita.1": ("Serie A", "Italie"),
+    "ger.1": ("Bundesliga", "Allemagne"),
+    "uefa.europa": ("Europa League", "Europe"),
+    "uefa.europa.conf": ("Conference League", "Europe"),
+    "fra.coupe_de_france": ("Coupe de France", "France"),
+    "fra.2": ("Ligue 2", "France"),
+    "por.1": ("Liga Portugal", "Portugal"),
+    "ned.1": ("Eredivisie", "Pays-Bas"),
+    "esp.copa_del_rey": ("Copa del Rey", "Espagne"),
+    "eng.fa": ("FA Cup", "Angleterre"),
+    "eng.league_cup": ("Coupe de la Ligue anglaise", "Angleterre"),
+    "ita.coppa_italia": ("Coupe d'Italie", "Italie"),
+}
+URL_CALENDRIER = "https://site.api.espn.com/apis/site/v2/sports/soccer/{code}/scoreboard?dates={debut}-{fin}"
+
+
+def calendrier_espn(code: str, debut: dt.date, fin: dt.date) -> list[dict]:
+    nom, pays = GRANDS_CHAMPIONNATS[code]
+    try:
+        r = requests.get(URL_CALENDRIER.format(code=code, debut=debut.strftime("%Y%m%d"), fin=fin.strftime("%Y%m%d")),
+                         headers=ENTETES_HTTP, timeout=12)
+        r.raise_for_status()
+        events = r.json().get("events", [])
+    except Exception:
+        return []
+    out = []
+    for ev in events:
+        try:
+            comp = ev["competitions"][0]
+            eq = {c["homeAway"]: c for c in comp["competitors"]}
+            quand = dt.datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(TZ)
+            out.append({"dom": eq["home"]["team"].get("shortDisplayName") or eq["home"]["team"]["displayName"],
+                        "ext": eq["away"]["team"].get("shortDisplayName") or eq["away"]["team"]["displayName"],
+                        "comp": nom, "pays": pays, "cotes": None, "repartition": None, "grand": True,
+                        "date": quand.date().isoformat(), "heure": quand.strftime("%Hh%M"), "source": "ESPN"})
+        except (KeyError, IndexError, ValueError, TypeError):
+            continue
+    return out
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def recuperer_matchs_fdj() -> dict:
+    heure = maintenant().strftime("%Hh%M")
+    erreurs, apercu, fdj = [], "", []
     try:
         r = requests.get(PAGE_MATCHS_FDJ, headers=ENTETES_HTTP, timeout=12)
         r.raise_for_status()
         texte = page_en_texte(r.text)
+        apercu = texte[:3000]
+        fdj = lire_matchs_fdj(texte)
     except Exception as e:
         code = getattr(getattr(e, "response", None), "status_code", None)
-        return {"matchs": [], "erreurs": [f"football : {code or type(e).__name__}"], "heure": maintenant().strftime("%Hh%M")}
-    return {"matchs": lire_matchs_fdj(texte), "erreurs": [], "heure": maintenant().strftime("%Hh%M"),
-            "apercu": texte[:3000]}
+        erreurs.append(f"FDJ : {code or type(e).__name__}")
+    debut = maintenant().date()
+    fin = debut + dt.timedelta(days=7)
+    grands = []
+    for code in GRANDS_CHAMPIONNATS:
+        grands += calendrier_espn(code, debut, fin)
+    # Les cotes FDJ viennent compléter les grands matchs quand la FDJ les propose
+    restants = []
+    for m in fdj:
+        cible = None
+        for gm in grands:
+            if gm["date"] == m["date"] and ressemblance(m["dom"], gm["dom"]) + ressemblance(m["ext"], gm["ext"]) >= 1.45:
+                cible = gm
+                break
+        if cible:
+            cible["cotes"], cible["repartition"] = m["cotes"], m.get("repartition")
+        else:
+            restants.append(m)
+    if not grands:
+        erreurs.append("calendrier des grands championnats indisponible")
+    return {"matchs": grands + restants, "erreurs": erreurs if not (grands or fdj) else [], "heure": heure,
+            "apercu": apercu, "nb_fdj": len(fdj), "nb_grands": len(grands)}
 
 
 def html_match(m: dict) -> str:
-    x = probas_match({"dom": m["dom"], "ext": m["ext"], "cotes": m.get("cotes")}, st.session_state.poids_cotes)
+    x = probas_match({"dom": m["dom"], "ext": m["ext"], "cotes": m.get("cotes"), "repartition": m.get("repartition")},
+                     st.session_state.poids_cotes)
     p = x["p"]
     ordre = sorted(range(3), key=lambda k: -p[k])
     top, sec = ordre[0], ordre[1]
@@ -667,7 +761,7 @@ def html_match(m: dict) -> str:
             cls += " nul" if k == 1 else " on"
         elif double and k == sec:
             cls += " add"
-        cote = fr(m["cotes"][k], 2) if m.get("cotes") else "—"
+        cote = fr(m["cotes"][k], 2) if m.get("cotes") else ""
         cases.append(f'<div class="{cls} mt-bx">{ISSUES[k]} <b>{cote}</b><small>{round(p[k] * 100)}%</small></div>')
     noms = [m["dom"], "Match nul", m["ext"]]
     conseil = noms[top] if top != 1 else "Match nul"
@@ -914,6 +1008,8 @@ def titre_grille(g: dict) -> str:
     if g.get("nom_perso"):
         return g["nom_perso"]
     d = dt.date.fromisoformat(g["jour"])
+    if not g.get("limite") and g.get("source") == "FDJ":
+        return f"🔜 Grille à venir — ouverte {JOURS[d.weekday()]} {d.day} {MOIS[d.month - 1]}"
     return f"Grille du {JOURS[d.weekday()]} {d.day} {MOIS[d.month - 1]}"
 
 
@@ -1114,6 +1210,7 @@ CSS = f"""
 .lf-leg span::before {{ content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px;
   margin-right: 4px; vertical-align: -1px; background: var(--c); }}
 .bx.nul {{ background: {ORANGE}; border-color: {ORANGE}; color: #fff; }}
+.mt-jour {{ font-weight: 800; font-size: .9rem; margin: 10px 0 4px; color: #2E3A4B; }}
 .mt-mur {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px; align-items: start; }}
 .mt {{ background: #1b2430; border-radius: 12px; padding: 8px 10px; color: #fff; }}
 .mt-h {{ display: flex; justify-content: space-between; font-size: .7rem; color: #9fb0c4; margin-bottom: 4px; gap: 6px; }}
@@ -1639,35 +1736,65 @@ with onglets[1]:
     mj = ss.get("matchs_fdj") or {}
     tous_m = mj.get("matchs", [])
     if not tous_m:
-        st.warning("⚠️ Matchs du jour indisponibles pour l'instant"
+        st.warning("⚠️ Matchs indisponibles pour l'instant"
                    + (f" ({', '.join(mj.get('erreurs', []))})" if mj.get("erreurs") else "")
                    + ". Clique 🔄 Actualiser les données plus tard.")
         if mj.get("apercu"):
             with st.expander("🛠️ Ce que l'appli a reçu (à m'envoyer en photo) — clique pour voir"):
                 st.text(mj["apercu"])
     else:
-        du_jour_m = [m for m in tous_m if m.get("date") == jour.isoformat()]
-        if du_jour_m:
-            liste, titre_m = du_jour_m, "Matchs du jour"
+        st.caption(f"🔄 Mis à jour à {mj.get('heure', '?')} • {mj.get('nb_grands', 0)} grands matchs (7 jours) "
+                   f"• {mj.get('nb_fdj', 0)} matchs FDJ avec cotes.")
+        quand = {"jour": "Ce jour", "demain": "Demain", "7j": "7 prochains jours"}
+        ss.setdefault("quand_m", "7j")
+        q = st.radio("Quand", list(quand), key="quand_m", horizontal=True, format_func=lambda k: quand[k],
+                     label_visibility="collapsed")
+        d0 = jour
+        d1 = jour if q == "jour" else (jour + dt.timedelta(days=1) if q == "demain" else jour + dt.timedelta(days=7))
+        if q == "demain":
+            d0 = d1
+        periode_m = [m for m in tous_m if d0.isoformat() <= m["date"] <= d1.isoformat()]
+        # Liste des championnats : les grands d'abord (⭐), puis les autres
+        ordre_grands = [v[0] for v in GRANDS_CHAMPIONNATS.values()]
+        champs = {}
+        for m in periode_m:
+            champs.setdefault(m["comp"], []).append(m)
+        cles = sorted(champs, key=lambda c: (c not in ordre_grands,
+                                             ordre_grands.index(c) if c in ordre_grands else 0, c))
+        options = ["__grands__", "__tous__"] + cles
+        nb_grands = sum(len(champs[c]) for c in cles if c in ordre_grands)
+
+        def libelle_champ(c: str) -> str:
+            if c == "__grands__":
+                return f"⭐ Grandes affiches ({nb_grands})"
+            if c == "__tous__":
+                return f"🌍 Tous les matchs ({len(periode_m)})"
+            pays = champs[c][0]["pays"]
+            return f"{'⭐ ' if c in ordre_grands else ''}{drapeau(pays)} {c} ({len(champs[c])})"
+
+        if ss.get("champ_m") not in options:
+            ss.champ_m = "__grands__" if nb_grands else "__tous__"
+        choix_c = st.selectbox("🏆 Championnat", options, key="champ_m", format_func=libelle_champ)
+        if choix_c == "__grands__":
+            liste = [m for m in periode_m if m["comp"] in ordre_grands]
+        elif choix_c == "__tous__":
+            liste = periode_m
         else:
-            liste, titre_m = tous_m, "Prochains matchs"
-        st.caption(f"🔄 Matchs et cotes FDJ récupérés à {mj.get('heure', '?')} • {len(tous_m)} match(s).")
-        rech_m = st.text_input("🔎 Rechercher une équipe ou un pays", key="rech_matchs", placeholder="ex : Nice")
-        if rech_m:
-            r = norm(rech_m)
-            liste = [m for m in liste if r in norm(m["dom"] + " " + m["ext"] + " " + m["pays"] + " " + m["comp"])]
-        section(f"🏟️ {titre_m} — {len(liste)} match(s)")
+            liste = champs.get(choix_c, [])
+        section(f"🏟️ {libelle_champ(choix_c)}")
         st.markdown(f'<div class="lf-leg"><span style="--c:{BLEU}">Victoire conseillée</span>'
                     f'<span style="--c:{ORANGE}">Nul conseillé</span><span style="--c:{VERT}">Double chance</span>'
                     f'<span style="--c:#999">petit chiffre = % de chance</span></div>', unsafe_allow_html=True)
-        groupes: dict[tuple[str, str], list] = {}
-        for m in liste:
-            groupes.setdefault((m["pays"], m["comp"]), []).append(m)
-        for (pays, comp), ms in sorted(groupes.items(), key=lambda kv: (kv[0][0] != "France", kv[0][0], kv[0][1])):
-            libelle = f"{drapeau(pays)} {pays} — {comp} ({len(ms)})" if comp != pays else f"{drapeau(pays)} {pays} ({len(ms)})"
-            with st.expander(libelle, expanded=bool(rech_m)):
-                cartes = "".join(html_match(m) for m in sorted(ms, key=lambda x: x.get("heure") or ""))
-                st.markdown(f'<div class="mt-mur">{cartes}</div>', unsafe_allow_html=True)
+        if not liste:
+            st.info("Aucun match sur cette période pour ce choix. Essaie « 7 prochains jours » ou un autre championnat.")
+        par_jour: dict[str, list] = {}
+        for m in sorted(liste, key=lambda x: (x["date"], (x.get("heure") or "").replace("avant ", ""))):
+            par_jour.setdefault(m["date"], []).append(m)
+        for jr, ms in par_jour.items():
+            d = dt.date.fromisoformat(jr)
+            st.markdown(f'<div class="mt-jour">📅 {JOURS[d.weekday()].capitalize()} {d.day} {MOIS[d.month - 1]}</div>',
+                        unsafe_allow_html=True)
+            st.markdown('<div class="mt-mur">' + "".join(html_match(m) for m in ms) + "</div>", unsafe_allow_html=True)
 
 # =========================== Onglet 3 : Consensus =========================== #
 with onglets[2]:
