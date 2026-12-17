@@ -20,7 +20,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import requests
 import streamlit as st
+from bs4 import BeautifulSoup
 
 # --------------------------------------------------------------------------- #
 #  Réglages généraux
@@ -70,7 +72,15 @@ NIVEAUX = {
     "rodez": 1530, "boulogne": 1500, "nancy": 1520, "le mans": 1520, "caen": 1500, "sochaux": 1480,
     "rouen": 1470, "nimes": 1430, "versailles": 1460, "valenciennes": 1460, "orleans": 1450,
     "dijon": 1470, "quevilly": 1460, "bourg": 1450, "concarneau": 1440, "chateauroux": 1430,
-    "cannes": 1400, "bayonne": 1370, "pontarlier": 1360,
+    "cannes": 1400, "bayonne": 1370, "pontarlier": 1360, "bourgenbresse": 1450, "bourg en bresse": 1450,
+    "racing cf": 1380, "racing club de france": 1380, "limonest": 1360, "chambly": 1380, "epinal": 1380,
+    "fleury": 1400, "besancon": 1380, "endoume": 1340, "saint omer": 1330, "st omer": 1330, "bressuire": 1330,
+    "genets anglet": 1330, "anglet": 1330, "milizac": 1300, "castanet": 1300, "sthilaire": 1300,
+    "st hilaire": 1300, "saint hilaire": 1300, "thaon": 1300, "chateaubriant": 1340, "quevilly rouen": 1460,
+    "lincoln": 1500, "panathinaikos": 1650, "etoile rouge": 1680, "lugano": 1620, "saint trond": 1560,
+    "st trond": 1560, "egnatia": 1450, "mjallby": 1550, "craiova": 1600, "copenhague": 1680,
+    "la gantoise": 1620, "gent": 1620, "brann": 1600, "cska sofia": 1580, "thun": 1550, "pafos": 1580,
+    "hearts": 1580, "midtjylland": 1680, "hajduk split": 1600, "venezia": 1580, "monza": 1580,
     # Angleterre
     "manchester city": 1880, "man city": 1880, "arsenal": 1900, "liverpool": 1880, "chelsea": 1820,
     "manchester united": 1750, "man united": 1750, "man utd": 1750, "tottenham": 1740, "spurs": 1740,
@@ -142,7 +152,7 @@ def niveau_equipe(nom: str) -> tuple[int, bool]:
     cle = " ".join(utiles)
     if cle in NIVEAUX:
         return NIVEAUX[cle], True
-    return 1500, False
+    return 1450, False
 
 
 def fr(x: float, d: int = 1) -> str:
@@ -367,6 +377,21 @@ def extraire_matchs(texte: str, ref: dt.datetime | None = None) -> list[dict]:
     return matchs
 
 
+def decouper_grilles(texte: str) -> list[str]:
+    """Une page Pronosoft contient plusieurs grilles : on coupe à chaque « Loto Foot X n°Y »."""
+    lignes = texte.replace("\r", "").split("\n")
+    debuts = [i for i, l in enumerate(lignes) if re.search(r"loto\s*foot\s*(7|8|12|15)\b", l, re.I)]
+    if not debuts:
+        return [texte]
+    morceaux = []
+    if any(l.strip() for l in lignes[:debuts[0]]) and extraire_matchs("\n".join(lignes[:debuts[0]])):
+        morceaux.append("\n".join(lignes[:debuts[0]]))
+    for k, d in enumerate(debuts):
+        fin = debuts[k + 1] if k + 1 < len(debuts) else len(lignes)
+        morceaux.append("\n".join(lignes[d:fin]))
+    return morceaux
+
+
 def lignes_ordre(texte: str, n: int) -> list[list[str]]:
     """Lignes du type « 1 2 2 N 1 1N 2 1 » : un choix par match, dans l'ordre de la grille."""
     res = []
@@ -381,13 +406,448 @@ def lignes_ordre(texte: str, n: int) -> list[list[str]]:
 
 
 # --------------------------------------------------------------------------- #
+#  Récupération automatique des grilles officielles (site FDJ Parions Sport point de vente)
+# --------------------------------------------------------------------------- #
+PAGES_FDJ = [
+    "https://www.pointdevente.parionssport.fdj.fr/grilles/ouvertes/loto-foot",
+    "https://www.pointdevente.parionssport.fdj.fr/grilles/prochaines",
+]
+ENTETES_HTTP = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/131.0 Safari/537.36",
+    "Accept-Language": "fr-FR,fr;q=0.9",
+}
+RE_TETE_FDJ = re.compile(r"(?:\bLF|Loto\s*Foot)\s*(7|8|12|15)\s*N\s*°\s*(\d+)", re.I)
+RE_LIMITE_FDJ = re.compile(r"(fin de valid\w*|validation avant|jouable à partir du)\.?\s*:?\s*"
+                           r"(?:[a-zéû]+\s+)?(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\s*(?:à\s*)?(\d{1,2})\s*h\s*(\d{2})?", re.I)
+RE_MATCH_FDJ = re.compile(r"(?:(?<![\d%])\d{1,2}\s+)?(\S.*?)\s+1\s+N\s+2\s+(\S.*?)"
+                          r"(?:\s+(\d{1,3})\s*%\s*(\d{1,3})\s*%\s*(\d{1,3})\s*%)", re.I)
+
+
+def page_en_texte(html_brut: str) -> str:
+    soup = BeautifulSoup(html_brut, "html.parser")
+    for t in soup(["script", "style", "noscript", "svg"]):
+        t.decompose()
+    return soup.get_text("\n")
+
+
+def date_fdj(jour: int, mois: int, an: str | None, h: int, mi: int, ref: dt.datetime) -> dt.datetime | None:
+    annee = int(an) + (2000 if an and len(an) == 2 else 0) if an else ref.year
+    try:
+        d = dt.datetime(annee, mois, jour, h, mi, tzinfo=TZ)
+    except ValueError:
+        return None
+    if not an and d < ref - dt.timedelta(days=180):
+        d = d.replace(year=annee + 1)
+    return d
+
+
+def lire_grilles_fdj(texte: str, ref: dt.datetime | None = None) -> list[dict]:
+    """Lit les grilles Loto Foot dans le texte d'une page FDJ (titre « LF 8 N°176 fin de valid. 18/12 17h55 »)."""
+    ref = ref or maintenant()
+    plat = re.sub(r"\s+", " ", texte)
+    tetes = list(RE_TETE_FDJ.finditer(plat))
+    grilles = []
+    for k, t in enumerate(tetes):
+        fin = tetes[k + 1].start() if k + 1 < len(tetes) else len(plat)
+        bloc = plat[t.end():fin]
+        n, num = int(t.group(1)), t.group(2)
+        limite, ouverte_le = None, None
+        ml = RE_LIMITE_FDJ.search(bloc[:160])
+        if ml:
+            d = date_fdj(int(ml.group(2)), int(ml.group(3)), ml.group(4), int(ml.group(5)), int(ml.group(6) or 0), ref)
+            if "jouable" in ml.group(1).lower():
+                ouverte_le = d
+            else:
+                limite = d
+            bloc = bloc[ml.end():]
+        matchs = []
+        for m in RE_MATCH_FDJ.finditer(bloc):
+            dom = nettoyer_equipe(m.group(1))
+            ext = nettoyer_equipe(m.group(2))
+            if not (equipe_valide(dom) and equipe_valide(ext)):
+                continue
+            rep = [float(m.group(i)) for i in (3, 4, 5)]
+            matchs.append({"dom": dom, "ext": ext, "repartition": rep if sum(rep) > 0 else None})
+            if len(matchs) == n:
+                break
+        if len(matchs) == n:
+            grilles.append({"nom": f"Loto Foot {n} n°{num}", "type": str(n), "limite": limite,
+                            "ouverte_le": ouverte_le, "matchs": matchs})
+    return grilles
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def telecharger_pages_fdj() -> tuple[list[str], list[str], str]:
+    textes, erreurs = [], []
+    for url in PAGES_FDJ:
+        try:
+            r = requests.get(url, headers=ENTETES_HTTP, timeout=12)
+            r.raise_for_status()
+            textes.append(page_en_texte(r.text))
+        except Exception as e:  # le site peut refuser ou être en panne : l'appli continue
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            erreurs.append(f"{url.rsplit('/', 1)[-1]} : {code or type(e).__name__}")
+    return textes, erreurs, maintenant().strftime("%Hh%M")
+
+
+def synchroniser_fdj(donnees: dict) -> dict:
+    textes, erreurs, heure = telecharger_pages_fdj()
+    trouvees: dict[str, dict] = {}
+    for t in textes:
+        for x in lire_grilles_fdj(t):
+            # la page « grilles ouvertes » (avec date limite) passe avant « prochaines grilles »
+            if x["nom"] not in trouvees or (x["limite"] and not trouvees[x["nom"]]["limite"]):
+                trouvees[x["nom"]] = x
+    ajout = maj = 0
+    for x in trouvees.values():
+        g = next((g for g in donnees["grilles"] if g.get("nom") == x["nom"]), None)
+        if g is None:
+            g = nouvelle_grille(x["nom"], x["type"], x["matchs"], x["limite"])
+            if not x["limite"] and x["ouverte_le"]:
+                g["jour"] = x["ouverte_le"].date().isoformat()
+            g["source"] = "FDJ"
+            donnees["grilles"].insert(0, g)
+            ajout += 1
+            continue
+        if len(g["matchs"]) == len(x["matchs"]):
+            for m, nm in zip(g["matchs"], x["matchs"]):
+                if nm.get("repartition"):
+                    m["repartition"] = nm["repartition"]
+        if x["limite"]:
+            g["limite"] = x["limite"].isoformat()
+            g["jour"] = x["limite"].date().isoformat()
+        maj += 1
+    return {"ajout": ajout, "maj": maj, "vu": len(trouvees), "erreurs": erreurs, "heure": heure,
+            "pages": len(textes), "apercu": (textes[0][:3000] if textes else "")}
+
+
+PAGE_MATCHS_FDJ = "https://www.pointdevente.parionssport.fdj.fr/football"
+RE_COTES_FDJ = re.compile(r"^1\s*(\d{1,3},\d{2})\s*N\s*(\d{1,3},\d{2})\s*2\s*(\d{1,3},\d{2})")
+RE_DATE_HEURE = re.compile(r"(\d{1,2})/(\d{1,2})(?:/\d{2,4})?(?:\s*(?:à|-)?\s*(\d{1,2})\s*h\s*(\d{2}))?")
+RE_HEURE_SEULE = re.compile(r"^(\d{1,2})\s*[h:]\s*(\d{2})$")
+PAYS = {
+    "France": "🇫🇷", "Angleterre": "🏴", "Espagne": "🇪🇸", "Italie": "🇮🇹", "Allemagne": "🇩🇪", "Portugal": "🇵🇹",
+    "Belgique": "🇧🇪", "Pays-Bas": "🇳🇱", "Écosse": "🏴", "Ecosse": "🏴", "Turquie": "🇹🇷", "Suisse": "🇨🇭",
+    "Autriche": "🇦🇹", "Grèce": "🇬🇷", "Grece": "🇬🇷", "Croatie": "🇭🇷", "Serbie": "🇷🇸", "Roumanie": "🇷🇴",
+    "Bulgarie": "🇧🇬", "Chypre": "🇨🇾", "Danemark": "🇩🇰", "Suède": "🇸🇪", "Norvège": "🇳🇴", "Pologne": "🇵🇱",
+    "Rép. Tchèque": "🇨🇿", "Tchéquie": "🇨🇿", "Slovaquie": "🇸🇰", "Hongrie": "🇭🇺", "Russie": "🇷🇺", "Ukraine": "🇺🇦",
+    "Australie": "🇦🇺", "Japon": "🇯🇵", "Corée du Sud": "🇰🇷", "Chine": "🇨🇳", "Arabie Saoudite": "🇸🇦",
+    "Qatar": "🇶🇦", "Emirats": "🇦🇪", "Israël": "🇮🇱", "Israel": "🇮🇱", "Maroc": "🇲🇦", "Algérie": "🇩🇿",
+    "Tunisie": "🇹🇳", "Egypte": "🇪🇬", "Égypte": "🇪🇬", "Afrique du Sud": "🇿🇦", "Brésil": "🇧🇷",
+    "Argentine": "🇦🇷", "Mexique": "🇲🇽", "Etats-Unis": "🇺🇸", "États-Unis": "🇺🇸", "USA": "🇺🇸",
+    "Azerbaïdjan": "🇦🇿", "Bosnie-Herzégovine": "🇧🇦", "Pays de Galles": "🏴", "Irlande": "🇮🇪",
+    "Europe": "🇪🇺", "Monde": "🌍", "Afrique": "🌍",
+}
+LIGUES_PAYS = {
+    "premier league": "Angleterre", "championship": "Angleterre", "fa cup": "Angleterre", "league cup": "Angleterre",
+    "liga": "Espagne", "copa del rey": "Espagne", "serie a": "Italie", "serie b": "Italie", "coupe d'italie": "Italie",
+    "bundesliga": "Allemagne", "ligue 1": "France", "ligue 2": "France", "national": "France",
+    "coupe de france": "France", "eredivisie": "Pays-Bas", "jupiler": "Belgique", "super lig": "Turquie",
+    "süper lig": "Turquie", "ligue des champions": "Europe", "champions league": "Europe",
+    "europa league": "Europe", "conference league": "Europe", "ligue europa": "Europe", "mls": "Etats-Unis",
+    "a-league": "Australie", "can": "Afrique", "coupe d'afrique": "Afrique", "coupe du monde": "Monde",
+}
+
+
+def drapeau(pays: str) -> str:
+    return PAYS.get(pays, "⚽")
+
+
+def pays_de(comp: str) -> str:
+    c = comp.strip()
+    m = re.match(r"^D\d+\s+(.+)$", c)
+    if m:
+        return m.group(1).strip()
+    for p in sorted(PAYS, key=len, reverse=True):
+        if p.lower() in c.lower():
+            return p
+    for cle, p in LIGUES_PAYS.items():
+        if cle in c.lower():
+            return p
+    return "Autres"
+
+
+def ressemble_compet(l: str) -> bool:
+    if len(l) > 45 or RE_SEP.search(l) or RE_DATE_HEURE.search(l) or not re.search(r"[A-Za-zÀ-ÿ]{2}", l):
+        return False
+    b = l.lower()
+    return bool(re.match(r"^d\d+\s", b)) or pays_de(l) != "Autres" or any(
+        k in b for k in ("coupe", "ligue", "liga", "league", "cup", "serie", "division", "championnat"))
+
+
+def lire_matchs_fdj(texte: str, ref: dt.datetime | None = None) -> list[dict]:
+    """Lit les matchs 1N2 (équipes, compétition, date, heure, cotes) dans la page football FDJ."""
+    ref = ref or maintenant()
+    lignes = [re.sub(r"\s+", " ", l).strip() for l in texte.split("\n")]
+    lignes = [l for l in lignes if l]
+    matchs, vus = [], set()
+    i = 0
+    while i < len(lignes):
+        fenetre = " ".join(lignes[i:i + 6])
+        mc = RE_COTES_FDJ.match(fenetre)
+        if not mc:
+            i += 1
+            continue
+        cotes = [lire_nombre(x) for x in mc.groups()]
+        dom = ext = comp = None
+        jour_m, heure = None, None
+        for j in range(i - 1, max(-1, i - 9), -1):
+            l = lignes[j]
+            if dom is None:
+                d = decomposer_ligne(l)
+                if d and not d.get("cotes"):
+                    dom, ext = d["dom"], d["ext"]
+                    if d.get("heure"):
+                        heure = d["heure"]
+                    continue
+            mdh = RE_DATE_HEURE.search(l)
+            if mdh and jour_m is None and "/" in l:
+                avant = l[:mdh.start()].strip(" -•|")
+                if comp is None and dom is not None and avant and ressemble_compet(avant):
+                    comp = avant
+                try:
+                    jour_m = dt.date(ref.year, int(mdh.group(2)), int(mdh.group(1)))
+                    if jour_m < ref.date() - dt.timedelta(days=180):
+                        jour_m = jour_m.replace(year=ref.year + 1)
+                except ValueError:
+                    jour_m = None
+                if mdh.group(3) and heure is None:
+                    heure = (int(mdh.group(3)), int(mdh.group(4)))
+                continue
+            mh = RE_HEURE_SEULE.match(l)
+            if mh and heure is None:
+                heure = (int(mh.group(1)), int(mh.group(2)))
+                continue
+            if comp is None and dom is not None and ressemble_compet(l):
+                comp = l.split("•")[0].strip()
+            if RE_COTES_FDJ.match(" ".join(lignes[j:j + 6])) and j < i:
+                break
+        if dom and all(c and c > 1.0 for c in cotes):
+            comp = comp or "Autres compétitions"
+            jour_m = jour_m or ref.date()
+            cle = (norm(dom), norm(ext), jour_m.isoformat())
+            if cle not in vus:
+                vus.add(cle)
+                matchs.append({"dom": dom, "ext": ext, "comp": comp, "pays": pays_de(comp), "cotes": cotes,
+                               "date": jour_m.isoformat(),
+                               "heure": f"{heure[0]:02d}h{heure[1]:02d}" if heure else None})
+        # avancer après les cotes
+        long, k = 0, i
+        while k < len(lignes) and long < mc.end():
+            long += len(lignes[k]) + 1
+            k += 1
+        i = max(k, i + 1)
+    return matchs
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def recuperer_matchs_fdj() -> dict:
+    try:
+        r = requests.get(PAGE_MATCHS_FDJ, headers=ENTETES_HTTP, timeout=12)
+        r.raise_for_status()
+        texte = page_en_texte(r.text)
+    except Exception as e:
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        return {"matchs": [], "erreurs": [f"football : {code or type(e).__name__}"], "heure": maintenant().strftime("%Hh%M")}
+    return {"matchs": lire_matchs_fdj(texte), "erreurs": [], "heure": maintenant().strftime("%Hh%M"),
+            "apercu": texte[:3000]}
+
+
+def html_match(m: dict) -> str:
+    x = probas_match({"dom": m["dom"], "ext": m["ext"], "cotes": m.get("cotes")}, st.session_state.poids_cotes)
+    p = x["p"]
+    ordre = sorted(range(3), key=lambda k: -p[k])
+    top, sec = ordre[0], ordre[1]
+    double = p[top] < 0.45 and p[sec] >= 0.28
+    cases = []
+    for k in range(3):
+        cls = "bx"
+        if k == top:
+            cls += " nul" if k == 1 else " on"
+        elif double and k == sec:
+            cls += " add"
+        cote = fr(m["cotes"][k], 2) if m.get("cotes") else "—"
+        cases.append(f'<div class="{cls} mt-bx">{ISSUES[k]} <b>{cote}</b><small>{round(p[k] * 100)}%</small></div>')
+    noms = [m["dom"], "Match nul", m["ext"]]
+    conseil = noms[top] if top != 1 else "Match nul"
+    if double:
+        paire = "".join(ISSUES[k] for k in sorted([top, sec]))
+        conseil = f"Double chance {paire}"
+    return (f'<div class="mt"><div class="mt-h"><span>{esc(m["comp"])}</span><span>⏰ {esc(m.get("heure") or "—")}</span></div>'
+            f'<div class="mt-eq"><span>{esc(m["dom"])}</span><i>vs</i><span>{esc(m["ext"])}</span></div>'
+            f'<div class="mt-c">{"".join(cases)}</div>'
+            f'<div class="mt-ia">🤖 Kamusona : <b>{esc(conseil)}</b> ({round(p[top] * 100)} %)</div></div>')
+
+
+# --------------------------------------------------------------------------- #
+#  Résultats automatiques : scores (tableau public ESPN) + rapports Loto Foot (FDJ)
+# --------------------------------------------------------------------------- #
+URL_SCORES = "https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={jour}"
+PAGE_RAPPORTS_FDJ = "https://www.pointdevente.parionssport.fdj.fr/grilles/resultats/loto-foot"
+ALIAS_EQUIPES = {
+    "paris sg": "paris saint germain", "psg": "paris saint germain", "naples": "napoli", "valence": "valencia",
+    "cf valence": "valencia", "gerone": "girona", "la corogne": "deportivo la coruna", "seville": "sevilla",
+    "bologne": "bologna", "as rome": "roma", "rome": "roma", "juventus turin": "juventus",
+    "man united": "manchester united", "man city": "manchester city", "atl madrid": "atletico madrid",
+    "nottingham f": "nottingham forest", "etoile rouge": "red star belgrade", "mayence": "mainz",
+    "fribourg": "freiburg", "cologne": "koln", "francfort": "frankfurt", "inter": "internazionale",
+    "inter milan": "internazionale", "lazio rome": "lazio", "milan ac": "ac milan", "brighton hove": "brighton",
+    "bayern munich": "bayern munich", "majorque": "mallorca", "verone": "verona", "parme": "parma",
+    "pise": "pisa", "barcelone": "barcelona", "fc barcelone": "barcelona", "st etienne": "saint etienne",
+    "copenhague": "copenhagen", "la gantoise": "gent", "lisbonne": "lisbon", "glasgow rangers": "rangers",
+    "augsbourg": "augsburg", "hambourg": "hamburg", "werder breme": "werder bremen", "sporting": "sporting cp",
+}
+
+
+def cle_equipe(nom: str) -> str:
+    n = norm(nom)
+    return ALIAS_EQUIPES.get(n, n)
+
+
+def ressemblance(a: str, b: str) -> float:
+    return score_nom(cle_equipe(a), cle_equipe(b))
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def scores_du_jour(jour_iso: str) -> list[dict]:
+    """Tous les matchs de foot d'une date (score, état) depuis le tableau public ESPN."""
+    try:
+        r = requests.get(URL_SCORES.format(jour=jour_iso.replace("-", "")), headers=ENTETES_HTTP, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+    except Exception:
+        return []
+    res = []
+    for ev in data.get("events", []):
+        try:
+            comp = ev["competitions"][0]
+            eq = {c["homeAway"]: c for c in comp["competitors"]}
+            statut = ev.get("status", {}).get("type", {})
+            res.append({
+                "dom": [eq["home"]["team"].get("displayName", ""), eq["home"]["team"].get("shortDisplayName", "")],
+                "ext": [eq["away"]["team"].get("displayName", ""), eq["away"]["team"].get("shortDisplayName", "")],
+                "bd": int(eq["home"].get("score") or 0), "be": int(eq["away"].get("score") or 0),
+                "fini": bool(statut.get("completed")), "etat": statut.get("state", ""),
+                "detail": statut.get("shortDetail") or statut.get("detail") or "",
+                "description": statut.get("description", ""),
+                "date": ev.get("date", ""),
+            })
+        except (KeyError, IndexError, ValueError, TypeError):
+            continue
+    return res
+
+
+def trouver_score(dom: str, ext: str, jours: list[str]) -> dict | None:
+    meilleur, choix = 0.0, None
+    for j in jours:
+        for ev in scores_du_jour(j):
+            sd = max(ressemblance(dom, x) for x in ev["dom"] if x)
+            se = max(ressemblance(ext, x) for x in ev["ext"] if x)
+            s = sd + se
+            if min(sd, se) >= 0.6 and s > meilleur and s >= 1.45:
+                meilleur, choix = s, ev
+    return choix
+
+
+def lire_score(ev: dict | None) -> dict:
+    """Score + résultat Loto Foot (temps réglementaire : prolongation ou tirs au but = N)."""
+    if not ev:
+        return {"etat": "inconnu", "score": None, "res": None, "txt": "Score introuvable"}
+    det = (ev["detail"] + " " + ev["description"]).lower()
+    if "postpon" in det or "cancel" in det or "report" in det:
+        return {"etat": "reporte", "score": None, "res": None, "txt": "Match reporté"}
+    score = f'{ev["bd"]}-{ev["be"]}'
+    if ev["fini"]:
+        if any(k in det for k in ("aet", "pen", "extra")):
+            return {"etat": "fini", "score": score, "res": "N", "txt": f"Terminé après prolongation ({score}) : N à 90 min"}
+        res = "1" if ev["bd"] > ev["be"] else ("N" if ev["bd"] == ev["be"] else "2")
+        return {"etat": "fini", "score": score, "res": res, "txt": "Terminé"}
+    if ev["etat"] == "in":
+        return {"etat": "en_cours", "score": score, "res": None, "txt": f"En cours ({ev['detail']})"}
+    return {"etat": "a_venir", "score": None, "res": None, "txt": "Pas encore joué"}
+
+
+def jours_grille(g: dict) -> list[str]:
+    base = dt.date.fromisoformat(g["jour"])
+    return [(base + dt.timedelta(days=k)).isoformat() for k in range(0, 4)
+            if base + dt.timedelta(days=k) <= maintenant().date()]
+
+
+def maj_resultats_auto(g: dict) -> int:
+    """Remplit les résultats manquants d'une grille. Renvoie le nombre de matchs terminés."""
+    n = len(g["matchs"])
+    res = list(g.get("resultats") or [None] * n)
+    scores = list(g.get("scores") or [None] * n)
+    jours = jours_grille(g)
+    if not jours:
+        return sum(1 for x in res if x)
+    for i, m in enumerate(g["matchs"]):
+        if res[i]:
+            continue
+        info = lire_score(trouver_score(m["dom"], m["ext"], jours))
+        if info["res"]:
+            res[i], scores[i] = info["res"], info["score"]
+    if res != (g.get("resultats") or [None] * n):
+        g["resultats"], g["scores"] = res, scores
+        sauver_donnees()
+    return sum(1 for x in res if x)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def rapports_fdj() -> dict:
+    """{'Loto Foot 8 n°175': '8/8 : 61,00 € (1110 gagnants)'} depuis la page résultats FDJ."""
+    try:
+        r = requests.get(PAGE_RAPPORTS_FDJ, headers=ENTETES_HTTP, timeout=12)
+        r.raise_for_status()
+        plat = re.sub(r"\s+", " ", page_en_texte(r.text))
+    except Exception:
+        return {}
+    out = {}
+    for m in re.finditer(r"LF\s*(7|8|12|15)\s*N\s*°\s*(\d+).{0,80}?Rang 1\s*\(\s*([\d\s]+?)\s*gagnants?"
+                         r"\s*:?\s*([\d\s]+,\d{2}\s*€)?", plat):
+        n, num, nb, montant = m.groups()
+        nb = nb.replace(" ", "")
+        txt = f"{n}/{n} : {montant.strip()} ({nb} gagnant{'s' if nb not in ('0', '1') else ''})" if montant \
+            else f"{n}/{n} : aucun gagnant"
+        out[f"Loto Foot {n} n°{num}"] = txt
+    return out
+
+
+def choix_robot(m: dict) -> str:
+    """Choix « Logique » du robot pour un match seul (avec double si serré)."""
+    p = probas_match(m, st.session_state.poids_cotes)["p"]
+    ordre = sorted(range(3), key=lambda k: -p[k])
+    if p[ordre[0]] < 0.45 and p[ordre[1]] >= 0.28:
+        return "".join(ISSUES[k] for k in sorted(ordre[:2]))
+    return ISSUES[ordre[0]]
+
+
+def html_resultat_match(m: dict, info: dict, choix: str) -> str:
+    coul_res = {"1": BLEU, "N": ORANGE, "2": VIOLET}
+    if info["res"]:
+        gagne = info["res"] in choix
+        verdict_txt = "✅ Gagné" if gagne else "❌ Perdu"
+        coul_v = VERT if gagne else ROUGE
+        badge = f'<span class="rm-res" style="background:{coul_res[info["res"]]}">{info["res"]}</span>'
+    else:
+        verdict_txt, coul_v, badge = "⏳ En attente", "#607080", '<span class="rm-res" style="background:#607080">?</span>'
+    score = info["score"] or "– –"
+    return (f'<div class="rm"><div class="rm-h">{esc(m.get("comp") or "")}</div>'
+            f'<div class="rm-eq"><span>{esc(m["dom"])}</span><b>{esc(score)}</b><span>{esc(m["ext"])}</span></div>'
+            f'<div class="rm-st">{esc(info["txt"])}</div>'
+            f'<div class="rm-bas"><span>Résultat {badge}</span><span>🤖 Kamusona : <b>{esc(choix)}</b></span>'
+            f'<span class="rm-v" style="background:{coul_v}">{verdict_txt}</span></div></div>')
+
+
+# --------------------------------------------------------------------------- #
 #  Données (grilles, consensus) — fichier JSON à côté de l'appli
 # --------------------------------------------------------------------------- #
 def grille_depart() -> dict:
-    """Grille du moment (Loto Foot 8 n°176) pour que l'appli ne s'ouvre pas vide."""
+    """Grille du vendredi 18 décembre, pour que l'appli ne s'ouvre pas vide."""
     noms = [("Nice", "Toulouse"), ("Versailles 78", "Nantes"), ("Clermont", "Red Star"), ("Bayonne", "Angers"),
             ("CA Pontarlier", "St Etienne"), ("Reims", "Rouen"), ("Nîmes", "Cannes"), ("Frosinone", "Lazio Rome")]
-    return nouvelle_grille("Loto Foot 8 n°176", "LF8", [{"dom": d, "ext": e} for d, e in noms],
+    return nouvelle_grille("Loto Foot 8 n°176", "8", [{"dom": d, "ext": e} for d, e in noms],
                            dt.datetime(2026, 12, 18, 17, 55, tzinfo=TZ))
 
 
@@ -417,7 +877,7 @@ def charger_donnees() -> dict:
                 return d
         except (OSError, json.JSONDecodeError):
             pass
-    return {"grilles": [grille_depart()]}
+    return {"grilles": []}
 
 
 def sauver_donnees() -> None:
@@ -447,6 +907,18 @@ def sauver_historique() -> None:
         st.session_state.historique.to_csv(FICHIER_HISTO, sep=";", index=False)
     except OSError:
         pass
+
+
+def titre_grille(g: dict) -> str:
+    """Nom affiché : ton nom perso s'il existe, sinon la date de la grille."""
+    if g.get("nom_perso"):
+        return g["nom_perso"]
+    d = dt.date.fromisoformat(g["jour"])
+    return f"Grille du {JOURS[d.weekday()]} {d.day} {MOIS[d.month - 1]}"
+
+
+def nb_matchs_txt(g: dict) -> str:
+    return f"{len(g['matchs'])} matchs"
 
 
 def grille_par_id(gid: str | None) -> dict | None:
@@ -505,7 +977,7 @@ def probas_match(m: dict, poids_cotes: float) -> dict:
         sources.append(f"consensus ({nb_avis})")
     p_rep = normaliser(m["repartition"]) if m.get("repartition") else None
     if p_rep:
-        vecteurs.append(p_rep); poids.append(0.10); sources.append("répartition")
+        vecteurs.append(p_rep); poids.append(0.10 if p_cotes else 0.35); sources.append("répartition FDJ")
     total = sum(poids)
     p = [sum(w * v[k] for w, v in zip(poids, vecteurs)) / total for k in range(3)]
     p = normaliser(p)
@@ -609,32 +1081,65 @@ CSS = f"""
 .sec {{ display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 1.05rem; margin: 10px 0 6px; flex-wrap: wrap; }}
 .sec .par {{ background: linear-gradient(90deg, {BLEU}, {VERT}); color: #fff; border-radius: 999px; padding: 2px 10px;
   font-size: .68rem; font-weight: 700; }}
-.lf {{ background: #fff; border-radius: 14px; overflow: hidden; border: 1px solid #d5dbe3; margin: 4px 0 6px;
-  box-shadow: 0 2px 8px rgba(0,0,0,.08); }}
-.lf-head {{ background: #1b2430; color: #fff; text-align: center; font-weight: 800; font-size: 1.15rem; padding: 10px; }}
-.lf-sub {{ text-align: center; color: #222; padding: 6px 8px 4px; font-size: .9rem; display: flex;
-  justify-content: center; gap: 6px 12px; flex-wrap: wrap; }}
-.lf-sub b {{ color: {ROUGE}; }}
-.lf-row {{ display: grid; grid-template-columns: 30px minmax(0,1fr) 46px 46px 46px minmax(0,1fr); gap: 5px;
-  align-items: center; padding: 3px 8px; }}
-.lf-num {{ background: #e3e6ea; color: #333; text-align: center; border-radius: 4px; padding: 7px 0; font-weight: 600; }}
-.lf-team {{ background: #eceef1; padding: 9px 8px; font-weight: 700; color: #111; white-space: nowrap; overflow: hidden;
-  text-overflow: ellipsis; font-size: .98rem; }}
+.lf-mur {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 10px; margin: 4px 0 8px; align-items: start; }}
+.lf {{ background: #fff; border-radius: 10px; overflow: hidden; border: 1px solid #d5dbe3; margin: 2px 0 4px;
+  box-shadow: 0 1px 5px rgba(0,0,0,.08); }}
+.lf.lf-sel {{ border: 2px solid {ROUGE}; }}
+.lf-head {{ background: #1b2430; color: #fff; text-align: center; font-weight: 800; font-size: .95rem; padding: 6px; }}
+.lf-sub {{ text-align: center; color: #333; padding: 3px 6px; font-size: .74rem; display: flex;
+  justify-content: center; align-items: center; gap: 4px 10px; flex-wrap: wrap; }}
+.lf-row {{ display: grid; grid-template-columns: 20px minmax(0,1fr) 32px 32px 32px minmax(0,1fr); gap: 3px;
+  align-items: center; padding: 2px 6px; }}
+.lf-num {{ background: #e3e6ea; color: #333; text-align: center; border-radius: 3px; padding: 4px 0; font-weight: 600;
+  font-size: .72rem; }}
+.lf-team {{ background: #eceef1; padding: 5px 5px; font-weight: 700; color: #111; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; font-size: .8rem; }}
 .lf-team.d {{ text-align: right; }}
-.bx {{ border: 2px solid #2f6a8f; border-radius: 7px; height: 46px; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; color: #2f6a8f; font-weight: 800; font-size: 1.1rem; line-height: 1;
+.lf-team.gagne {{ background: {VERT}; color: #fff; }}
+.lf-team.perd {{ background: {ROUGE}; color: #fff; }}
+.lf-team.egal {{ background: {ORANGE}; color: #fff; }}
+.lf-team.attente {{ background: #eceef1; color: #777; }}
+.lf-team .sc {{ background: rgba(0,0,0,.25); border-radius: 4px; padding: 0 5px; margin: 0 2px; }}
+.bx {{ border: 1.5px solid #2f6a8f; border-radius: 5px; height: 30px; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; color: #2f6a8f; font-weight: 800; font-size: .85rem; line-height: 1;
   background: #fff; }}
-.bx small {{ font-size: .6rem; font-weight: 600; margin-top: 3px; opacity: .85; }}
+.bx small {{ font-size: .5rem; font-weight: 600; margin-top: 1px; opacity: .8; }}
 .bx.on {{ background: {BLEU}; border-color: {BLEU}; color: #fff; }}
 .bx.surp {{ background: {ROUGE}; border-color: {ROUGE}; color: #fff; }}
 .bx.add {{ background: {VERT}; border-color: {VERT}; color: #fff; }}
-.bx.ok {{ outline: 3px solid #FFC107; outline-offset: 1px; }}
-.lf-foot {{ display: flex; justify-content: space-between; padding: 8px 12px 6px; font-size: .95rem; color: #222; }}
-.lf-cost {{ background: #263a4d; color: #fff; padding: 8px 14px; display: flex; justify-content: space-between;
-  font-weight: 700; flex-wrap: wrap; gap: 4px; }}
-.lf-leg {{ display: flex; gap: 10px; flex-wrap: wrap; font-size: .72rem; color: #555; padding: 0 12px 6px; }}
+.bx.ok {{ outline: 3px solid #FFC107; outline-offset: 1px; box-shadow: 0 0 6px #FFC107; }}
+.lf-cost {{ background: #263a4d; color: #fff; padding: 5px 10px; display: flex; justify-content: space-between;
+  font-weight: 700; flex-wrap: wrap; gap: 2px 8px; font-size: .74rem; margin-top: 3px; }}
+.lf-leg {{ display: flex; gap: 10px; flex-wrap: wrap; font-size: .72rem; color: #555; margin: 0 0 4px; }}
 .lf-leg span::before {{ content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px;
   margin-right: 4px; vertical-align: -1px; background: var(--c); }}
+.bx.nul {{ background: {ORANGE}; border-color: {ORANGE}; color: #fff; }}
+.mt-mur {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px; align-items: start; }}
+.mt {{ background: #1b2430; border-radius: 12px; padding: 8px 10px; color: #fff; }}
+.mt-h {{ display: flex; justify-content: space-between; font-size: .7rem; color: #9fb0c4; margin-bottom: 4px; gap: 6px; }}
+.mt-h span:first-child {{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.mt-eq {{ display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); gap: 6px; align-items: center;
+  font-weight: 800; font-size: .88rem; margin-bottom: 6px; }}
+.mt-eq span {{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.mt-eq span:last-child {{ text-align: right; }}
+.mt-eq i {{ font-size: .65rem; color: #9fb0c4; font-style: normal; }}
+.mt-c {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }}
+.mt-bx {{ height: 38px; flex-direction: row; gap: 4px; flex-wrap: wrap; align-content: center; font-size: .78rem; }}
+.mt-bx b {{ font-size: .85rem; }}
+.mt-bx small {{ width: 100%; text-align: center; margin-top: 0; }}
+.mt-ia {{ font-size: .74rem; margin-top: 6px; color: #dfe8f3; }}
+.mt-ia b {{ color: #FFD54F; }}
+.rm {{ background: #1b2430; border-radius: 14px; padding: 12px; color: #fff; max-width: 520px; }}
+.rm-h {{ font-size: .72rem; color: #9fb0c4; margin-bottom: 4px; }}
+.rm-eq {{ display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); gap: 10px; align-items: center;
+  font-weight: 800; font-size: 1rem; }}
+.rm-eq span {{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.rm-eq span:last-child {{ text-align: right; }}
+.rm-eq b {{ font-size: 1.7rem; background: #0d141c; border-radius: 10px; padding: 2px 12px; color: #FFD54F; }}
+.rm-st {{ text-align: center; font-size: .75rem; color: #9fb0c4; margin: 4px 0 8px; }}
+.rm-bas {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; font-size: .82rem; }}
+.rm-res {{ display: inline-block; border-radius: 6px; padding: 1px 9px; font-weight: 800; margin-left: 4px; }}
+.rm-v {{ border-radius: 999px; padding: 3px 12px; font-weight: 800; }}
 .tk-wrap {{ display: flex; flex-wrap: wrap; gap: 12px; margin: 4px 0 8px; }}
 .tk {{ flex: 1 1 260px; border-radius: 16px; padding: 14px; color: #fff; box-shadow: 0 3px 10px rgba(0,0,0,.15); }}
 .tk h4 {{ margin: 0; padding: 0; font-size: 1.05rem; color: #fff; font-weight: 800; }}
@@ -646,12 +1151,12 @@ CSS = f"""
 .pl.s {{ box-shadow: inset 0 0 0 3px #FFC107; }}
 .tk .ft {{ margin-top: 10px; font-size: .84rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px;
   font-weight: 700; }}
-.kpi-wrap {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 4px 0 8px; }}
+.kpi-wrap {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 4px 0 8px; align-items: start; }}
 .kpi {{ flex: 1 1 150px; border-radius: 14px; padding: 12px; color: #fff; text-align: center; }}
 .kpi .v {{ font-size: 1.6rem; font-weight: 800; line-height: 1.1; }}
 .kpi .l {{ font-size: .78rem; opacity: .92; }}
-.cd {{ display: inline-block; background: {ROUGE}; color: #fff; border-radius: 999px; padding: 2px 10px; font-weight: 700;
-  font-size: .82rem; }}
+.cd {{ display: inline-block; background: {ROUGE}; color: #fff; border-radius: 999px; padding: 1px 8px; font-weight: 700;
+  font-size: .72rem; }}
 .cd.ferme {{ background: #555; }}
 .ia-box {{ border: 2px solid {BLEU}; border-radius: 14px; padding: 10px; margin: 6px 0; background: #f5f9ff; }}
 .ia-row {{ display: grid; grid-template-columns: 26px minmax(0,1.4fr) repeat(3, 52px) minmax(0,1.3fr); gap: 5px;
@@ -666,10 +1171,13 @@ div.stButton > button[kind="primary"], div.stDownloadButton > button[kind="prima
   background: {ROUGE}; border-color: {ROUGE}; color: #fff; padding: .2rem .8rem; min-height: 0; font-size: .88rem; }}
 div.stButton > button[kind="secondary"] {{ padding: .15rem .7rem; min-height: 0; font-size: .85rem; }}
 @media (max-width: 520px) {{
-  .hero h1 {{ font-size: 1.3rem; }}
-  .lf-row {{ grid-template-columns: 22px minmax(0,1fr) 38px 38px 38px minmax(0,1fr); gap: 3px; padding: 3px 4px; }}
-  .lf-team {{ font-size: .84rem; padding: 8px 4px; }}
-  .bx {{ height: 42px; font-size: .98rem; }}
+  .hero {{ padding: 10px 14px; border-radius: 12px; border-bottom-width: 4px; }}
+  .hero h1 {{ font-size: 1.15rem; }}
+  .hero p {{ font-size: .74rem; }}
+  .ia-pill {{ padding: 3px 10px; font-size: .72rem; }}
+  .date-band {{ font-size: .78rem; padding: 6px; }}
+  .lf-mur {{ grid-template-columns: 1fr; }}
+  .lf-team {{ font-size: .76rem; padding: 5px 3px; }}
   .ia-row {{ grid-template-columns: 20px minmax(0,1fr) repeat(3, 40px); }}
   .ia-row .ia-v {{ grid-column: 2 / -1; }}
 }}
@@ -714,7 +1222,7 @@ def date_limite_txt(limite_iso: str | None) -> str:
     return f"Validation avant {JOURS[d.weekday()]} {d.day} {MOIS[d.month - 1]} {d.hour}h{d.minute:02d}"
 
 
-def html_grille(g: dict, res: dict, resultats: list | None = None) -> str:
+def html_grille(g: dict, res: dict, resultats: list | None = None, choisie: bool = False) -> str:
     lignes = []
     for i, m in enumerate(g["matchs"]):
         p = res["P"][i]["p"]
@@ -728,20 +1236,38 @@ def html_grille(g: dict, res: dict, resultats: list | None = None) -> str:
                     cls += " add"
             if resultats and resultats[i] == ISSUES[k]:
                 cls += " ok"
-            cases.append(f'<div class="{cls}">{ISSUES[k]}<small>{round(p[k] * 100)}%</small></div>')
+            cases.append(f'<div class="{cls}">{ISSUES[k]}<small>{round(p[k] * 100)}</small></div>')
+        cd = ce = ""
+        bd = be = ""
+        if resultats is not None:
+            r_i = resultats[i]
+            sc = (g.get("scores") or [None] * len(g["matchs"]))[i]
+            if sc and "-" in sc:
+                a, b = sc.split("-", 1)
+                bd, be = f' <b class="sc">{esc(a)}</b>', f'<b class="sc">{esc(b)}</b> '
+            if r_i == "1":
+                cd, ce = " gagne", " perd"
+            elif r_i == "2":
+                cd, ce = " perd", " gagne"
+            elif r_i == "N":
+                cd = ce = " egal"
+            else:
+                cd = ce = " attente"
         lignes.append(f'<div class="lf-row"><div class="lf-num">{i + 1}</div>'
-                      f'<div class="lf-team d" title="{esc(m["dom"])}">{esc(m["dom"])}</div>{"".join(cases)}'
-                      f'<div class="lf-team" title="{esc(m["ext"])}">{esc(m["ext"])}</div></div>')
-    leg = (f'<div class="lf-leg"><span style="--c:{BLEU}">Choix du robot</span>'
-           f'<span style="--c:{ROUGE}">Outsider</span><span style="--c:{VERT}">Double / triple</span>'
-           + ('<span style="--c:#FFC107">Résultat réel</span>' if resultats else "") + "</div>")
-    return (f'<div class="lf"><div class="lf-head">{esc(g["nom"])}</div>'
-            f'<div class="lf-sub">{esc(date_limite_txt(g.get("limite")))} {compte_a_rebours(g.get("limite"))}</div>'
+                      f'<div class="lf-team d{cd}" title="{esc(m["dom"])}">{esc(m["dom"])}{bd}</div>{"".join(cases)}'
+                      f'<div class="lf-team{ce}" title="{esc(m["ext"])}">{be}{esc(m["ext"])}</div></div>')
+    heure = ""
+    if g.get("limite"):
+        d = dt.datetime.fromisoformat(g["limite"])
+        heure = f"⏰ avant {d.hour}h{d.minute:02d}"
+    cout = fr(res["cout"], 2).replace(",00", "")
+    return (f'<div class="lf{" lf-sel" if choisie else ""}"><div class="lf-head">'
+            f'{"🎯 " if choisie else ""}{esc(titre_grille(g))}</div>'
+            f'<div class="lf-sub"><span>{esc(nb_matchs_txt(g))}</span><span>{heure}</span>'
+            f'{compte_a_rebours(g.get("limite"))}</div>'
             f'{"".join(lignes)}'
-            f'<div class="lf-foot"><span>Simples : {res["simples"]}</span><span>Doubles : {res["doubles"]}</span>'
-            f'<span>Triples : {res["triples"]}</span></div>{leg}'
-            f'<div class="lf-cost"><span>Coût : {fr(res["cout"], 2).replace(",00", "")} €</span>'
-            f'<span>{res["nb"]} combinaison(s) • {chance_txt(res["chance"])}</span></div></div>')
+            f'<div class="lf-cost"><span>{res["simples"]} S • {res["doubles"]} D • {res["triples"]} T</span>'
+            f'<span>💶 {cout} € • {chance_txt(res["chance"])}</span></div></div>')
 
 
 def html_ticket(cle: str, g: dict, res: dict) -> str:
@@ -792,6 +1318,8 @@ def score_nom(a: str, b: str) -> float:
     tb = {t for t in nb.split() if t not in MOTS_VIDES and not t.isdigit()}
     if ta & tb:
         r = max(r, 0.85)
+    elif any(len(x) >= 5 and len(y) >= 5 and x[:5] == y[:5] for x in ta for y in tb):
+        r = max(r, 0.8)   # « Bayonne » / « Aviron Bayonnais »
     return r
 
 
@@ -908,6 +1436,13 @@ ss = st.session_state
 ss.setdefault("budget", 2)
 ss.setdefault("prix", 1.0)
 ss.setdefault("poids_cotes", 0.60)
+if "synchro" not in ss:
+    with st.spinner("Récupération des grilles FDJ…"):
+        ss.synchro = synchroniser_fdj(ss.donnees)
+    sauver_donnees()
+if "matchs_fdj" not in ss:
+    with st.spinner("Récupération des matchs du jour…"):
+        ss.matchs_fdj = recuperer_matchs_fdj()
 if "grille_choisie" not in ss or not grille_par_id(ss.get("grille_choisie")):
     grilles = ss.donnees["grilles"]
     ss.grille_choisie = grilles[0]["id"] if grilles else None
@@ -916,14 +1451,20 @@ if "grille_choisie" not in ss or not grille_par_id(ss.get("grille_choisie")):
 with st.sidebar:
     jour = st.date_input("📅 Date", value=maintenant().date(), format="DD/MM/YYYY")
     if st.button("🔄 Actualiser les données", type="primary", width="stretch"):
+        telecharger_pages_fdj.clear()
+        recuperer_matchs_fdj.clear()
+        scores_du_jour.clear()
+        rapports_fdj.clear()
+        ss.pop("matchs_fdj", None)
         ss.donnees = charger_donnees()
         ss.historique = charger_historique()
+        ss.pop("synchro", None)
         st.rerun()
     with st.expander("⚙️ Réglages — clique pour voir", expanded=False):
         ss.prix = st.number_input("Prix d'une combinaison (€)", 0.1, 10.0, float(ss.prix), 0.1)
         ss.poids_cotes = st.slider("Poids des cotes dans le calcul", 0.2, 0.9, float(ss.poids_cotes), 0.05,
                                    help="Plus haut = le robot suit davantage les bookmakers.")
-        noms = {g["id"]: f'{g["nom"]} ({g["jour"]})' for g in ss.donnees["grilles"]}
+        noms = {g["id"]: f'{titre_grille(g)} ({nb_matchs_txt(g)})' for g in ss.donnees["grilles"]}
         if noms:
             a_suppr = st.selectbox("Supprimer une grille", list(noms), format_func=lambda k: noms[k])
             if st.button("🗑️ Supprimer cette grille"):
@@ -938,140 +1479,195 @@ st.markdown(f'<div class="hero"><div><h1>⚽ Kamusona SmartProno</h1>'
             f'<span class="ia-pill">🤖 IA incluse</span></div>', unsafe_allow_html=True)
 bandeau_date(jour)
 
-onglets = st.tabs(["⚽ Grilles du jour", "🎟️ Tickets suggérés", "🧠 Consensus", "🏁 Résultats", "📊 Bilan"])
+onglets = st.tabs(["⚽ Grilles du jour", "🏟️ Matchs du jour", "🧠 Consensus", "🏁 Résultats", "📊 Bilan"])
 
 # =========================== Onglet 1 : Grilles du jour =========================== #
 with onglets[0]:
     grilles = ss.donnees["grilles"]
-    with st.expander("📋 Coller une nouvelle grille — clique pour ouvrir", expanded=not grilles):
-        texte = st.text_area("Colle ici la grille (Pronosoft, FDJ, Winamax, Parions Sport…)", height=150,
-                             key="txt_grille", placeholder="Loto Foot 8 n°177\nNice - Toulouse\nReims - Rouen\n…")
-        nom_libre = st.text_input("Nom (facultatif)", key="nom_grille", placeholder="ex : Ma grille du samedi")
-        if st.button("➕ Créer la grille", type="primary"):
-            matchs = extraire_matchs(texte)
-            if not matchs:
-                st.error("Je n'ai trouvé aucun match. Exemple de ligne : Nice - Toulouse")
-            else:
-                nom, type_ = lire_nom_grille(texte)
+    sy = ss.get("synchro") or {}
+    if sy.get("vu"):
+        st.caption(f"🔄 Grilles FDJ récupérées automatiquement à {sy['heure']} : {sy['vu']} grille(s)"
+                   + (f", dont {sy['ajout']} nouvelle(s)" if sy.get("ajout") else "") + ".")
+    else:
+        st.warning("⚠️ Récupération automatique des grilles FDJ impossible pour l'instant"
+                   + (f" ({', '.join(sy.get('erreurs', []))})" if sy.get("erreurs") else "")
+                   + ". Clique 🔄 Actualiser plus tard, ou colle les grilles en secours ci-dessous.")
+        if sy.get("apercu"):
+            with st.expander("🛠️ Ce que l'appli a reçu (à m'envoyer en photo) — clique pour voir"):
+                st.text(sy["apercu"])
+    with st.expander("📋 Coller des grilles (secours) — clique pour ouvrir", expanded=False):
+        st.caption("Astuce : sur Pronosoft (Loto Foot → Pronostics), copie TOUTE la page : "
+                   "toutes les grilles de la semaine arrivent d'un coup.")
+        texte = st.text_area("Colle ici (Pronosoft, FDJ, Winamax, Parions Sport…)", height=150,
+                             key="txt_grille", placeholder="Nice - Toulouse\nReims - Rouen\n…")
+        nom_libre = st.text_input("Nom (facultatif, pour une seule grille)", key="nom_grille",
+                                  placeholder="ex : Ma grille du samedi")
+        if st.button("➕ Créer les grilles", type="primary"):
+            morceaux = decouper_grilles(texte)
+            crees, deja = [], 0
+            for morceau in morceaux:
+                matchs = extraire_matchs(morceau)
+                if not matchs:
+                    continue
+                nom, type_ = lire_nom_grille(morceau)
+                if nom and any(x.get("nom") == nom for x in ss.donnees["grilles"]):
+                    deja += 1
+                    continue
                 if not type_:
-                    type_ = f"LF{len(matchs)}" if len(matchs) in (7, 8, 12, 15) else "Perso"
-                limite = lire_date_limite(texte, maintenant())
-                g = nouvelle_grille(nom_libre.strip() or nom or "", type_, matchs, limite)
+                    type_ = str(len(matchs))
+                limite = lire_date_limite(morceau, maintenant())
+                g = nouvelle_grille(nom or "", type_, matchs, limite)
+                g["nom_perso"] = (nom_libre.strip() or None) if len(morceaux) == 1 else None
                 if not g["limite"]:
                     g["jour"] = jour.isoformat()
-                if not g["nom"]:
-                    jg = dt.date.fromisoformat(g["jour"])
-                    g["nom"] = f"Grille du {jg.strftime('%d/%m')} ({len(matchs)} matchs)"
-                nom = g["nom"]
                 ss.donnees["grilles"].insert(0, g)
-                ss.grille_choisie = g["id"]
+                crees.append(g)
+            if crees:
+                ss.grille_choisie = crees[-1]["id"]
                 sauver_donnees()
-                st.success(f"✅ {len(matchs)} matchs ajoutés dans « {nom} ».")
+                ss["msg_creation"] = f"✅ {len(crees)} grille(s) ajoutée(s)" + (
+                    f", {deja} déjà présente(s)" if deja else "") + "."
                 st.rerun()
+            elif deja:
+                st.info(f"Ces {deja} grille(s) sont déjà dans l'appli.")
+            else:
+                st.error("Je n'ai trouvé aucun match. Exemple de ligne : Nice - Toulouse")
+    if ss.get("msg_creation"):
+        st.success(ss.pop("msg_creation"))
 
-    c1, c2 = st.columns([1, 1])
-    with c1:
-        types = sorted({g["type"] for g in grilles})
-        filtre = st.multiselect("Type de grille", types, default=[], placeholder="Toutes les grilles")
-    with c2:
-        recherche = st.text_input("🔎 Rechercher une équipe", placeholder="ex : Nice")
+    # ----- Période + filtres -----
+    lundi = jour - dt.timedelta(days=jour.weekday())
+    periodes = {
+        "jour": ("Ce jour", jour, jour),
+        "semaine": ("Cette semaine", lundi, lundi + dt.timedelta(days=6)),
+        "suivante": ("Semaine prochaine", lundi + dt.timedelta(days=7), lundi + dt.timedelta(days=13)),
+        "tout": ("Tout à venir", jour, dt.date(2100, 1, 1)),
+    }
+    ss.setdefault("periode", "semaine")
+    periode = st.radio("Période", list(periodes), key="periode", horizontal=True,
+                       format_func=lambda k: periodes[k][0], label_visibility="collapsed")
+    with st.expander("🔎 Filtres — clique pour voir"):
+        c1, c2 = st.columns([1, 1])
+        types = sorted({nb_matchs_txt(g) for g in grilles}, key=lambda t: int(t.split()[0]))
+        filtre = c1.multiselect("Nombre de matchs", types, default=[], placeholder="Toutes les grilles")
+        recherche = c2.text_input("Rechercher une équipe", placeholder="ex : Nice")
 
     def visible(g: dict) -> bool:
-        if filtre and g["type"] not in filtre:
+        _, d1, d2 = periodes[periode]
+        if not (d1.isoformat() <= g["jour"] <= d2.isoformat()):
+            return False
+        if filtre and nb_matchs_txt(g) not in filtre:
             return False
         if recherche:
             r = norm(recherche)
             return any(r in norm(m["dom"]) or r in norm(m["ext"]) for m in g["matchs"])
         return True
 
-    du_jour = [g for g in grilles if g["jour"] == jour.isoformat() and visible(g)]
-    a_venir = sorted([g for g in grilles if g["jour"] > jour.isoformat() and visible(g)], key=lambda g: g["jour"])
-    if du_jour:
-        a_montrer, titre = du_jour, "Grilles du jour"
-    else:
-        a_montrer, titre = a_venir[:4], "Prochaines grilles"
-    section(f"⚽ {titre}")
+    a_montrer = sorted([g for g in grilles if visible(g)], key=lambda g: (g.get("limite") or g["jour"]))
+    ss.setdefault("strat_page", "logique")
+    strat = st.radio("Stratégie", list(STRATEGIES), horizontal=True, key="strat_page",
+                     format_func=lambda k: STRATEGIES[k]["nom"], label_visibility="collapsed")
+    section(f"⚽ {periodes[periode][0]} — {len(a_montrer)} grille(s)")
     if not a_montrer:
-        st.info("Aucune grille pour cette date. Colle une grille juste au-dessus 👆")
-
-    for g in a_montrer:
-        cle_s = f"strat_{g['id']}"
-        ss.setdefault(cle_s, "logique")
-        strat = st.radio("Stratégie", list(STRATEGIES), horizontal=True, key=cle_s,
-                         format_func=lambda k: STRATEGIES[k]["nom"], label_visibility="collapsed")
-        res = construire(g, strat, ss.budget, ss.prix, ss.poids_cotes)
-        st.markdown(html_grille(g, res), unsafe_allow_html=True)
-        b1, b2, b3 = st.columns([1.2, 1.4, 1])
-        with b1:
-            choisie = ss.grille_choisie == g["id"]
-            if st.button("✅ Grille choisie" if choisie else "🎯 Choisir cette grille", key=f"ch_{g['id']}",
-                         type="primary", disabled=choisie):
-                ss.grille_choisie = g["id"]
-                st.rerun()
-        with b2:
-            cle_ia = f"ia_{g['id']}"
-            if st.button("🤖 Pronostic IA Kamusona", key=f"bia_{g['id']}"):
-                ss[cle_ia] = not ss.get(cle_ia, False)
-                st.rerun()
-        with b3:
-            if strat == "hasard" and st.button("🎲 Relancer", key=f"rl_{g['id']}"):
-                g["graine"] = random.randint(1, 10 ** 6)
-                sauver_donnees()
-                st.rerun()
-        if ss.get(f"ia_{g['id']}"):
-            st.markdown(html_ia(g, res), unsafe_allow_html=True)
-            if st.button("✖ Fermer", key=f"fia_{g['id']}"):
-                ss[f"ia_{g['id']}"] = False
-                st.rerun()
-        st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
-
-    autres = [g for g in grilles if g not in a_montrer]
-    if autres:
-        with st.expander(f"🗂️ Autres grilles ({len(autres)}) — clique pour voir"):
-            for g in autres:
-                c_a, c_b = st.columns([3, 1])
-                c_a.write(f"**{g['nom']}** — {g['jour']} — {len(g['matchs'])} matchs")
-                if c_b.button("🎯 Choisir", key=f"cha_{g['id']}"):
-                    ss.grille_choisie = g["id"]
-                    st.rerun()
-
-    with st.expander("📖 Mode d'emploi — clique pour lire"):
-        st.markdown(
-            "- **Coller une grille** : sur Pronosoft ou FDJ, sélectionne la grille (ou les matchs), copie, colle, clique.\n"
-            "- Lignes acceptées : `Nice - Toulouse`, `Nice vs Toulouse 1,85 3,40 4,20`, `21h00 Reims - Rouen`.\n"
-            "- **Bleu** = choix du robot, **rouge** = outsider, **vert** = double/triple ajouté par le budget.\n"
-            "- Le petit % sous chaque case = probabilité calculée par le robot.\n"
-            "- Ajoute des cotes, des pronostics ou la forme dans l'onglet 🧠 Consensus : le robot devient plus précis.")
-
-# =========================== Onglet 2 : Tickets suggérés =========================== #
-with onglets[1]:
-    st.caption("Pour mettre à jour les tickets suggérés, choisis ta grille dans l'onglet 1.")
-    g = grille_par_id(ss.grille_choisie)
-    if not g:
-        st.info("Aucune grille choisie.")
+        st.info("Aucune grille sur cette période. Colle des grilles juste au-dessus 👆 ou choisis « Tout à venir ».")
     else:
-        section(f"🎟️ {esc(g['nom'])}")
+        cartes = []
+        for g in a_montrer:
+            res = construire(g, strat, ss.budget, ss.prix, ss.poids_cotes)
+            cartes.append(html_grille(g, res, choisie=(g["id"] == ss.grille_choisie)))
+        legende = (f'<div class="lf-leg"><span style="--c:{BLEU}">Choix du robot</span>'
+                   f'<span style="--c:{ROUGE}">Outsider</span><span style="--c:{VERT}">Double / triple</span>'
+                   f'<span style="--c:#999">petit chiffre = % de chance</span></div>')
+        st.markdown(legende + '<div class="lf-mur">' + "".join(cartes) + "</div>", unsafe_allow_html=True)
+
+        # ----- Grille choisie + Pronostic IA -----
+        ids = [g["id"] for g in a_montrer]
+        if ss.grille_choisie not in ids:
+            ss.grille_choisie = ids[0]
+        etiquettes = {g["id"]: f"{titre_grille(g)} • {nb_matchs_txt(g)}" + (
+            f" • {dt.datetime.fromisoformat(g['limite']).strftime('%Hh%M')}" if g.get("limite") else "")
+            for g in a_montrer}
+        choix_g = st.selectbox("🎯 Ma grille choisie (reprise dans les autres onglets)", ids,
+                               index=ids.index(ss.grille_choisie), format_func=lambda k: etiquettes[k])
+        if choix_g != ss.grille_choisie:
+            ss.grille_choisie = choix_g
+            st.rerun()
+        g = grille_par_id(ss.grille_choisie)
+        b1, b2 = st.columns([1.3, 1])
+        cle_ia = f"ia_{g['id']}"
+        if b1.button("🤖 Pronostic IA Kamusona", type="primary"):
+            ss[cle_ia] = not ss.get(cle_ia, False)
+            st.rerun()
+        if strat == "hasard" and b2.button("🎲 Relancer le hasard"):
+            g["graine"] = random.randint(1, 10 ** 6)
+            sauver_donnees()
+            st.rerun()
+        if ss.get(cle_ia):
+            res = construire(g, strat, ss.budget, ss.prix, ss.poids_cotes)
+            st.markdown(html_ia(g, res), unsafe_allow_html=True)
+            if st.button("✖ Fermer"):
+                ss[cle_ia] = False
+                st.rerun()
+
+        # ----- Tickets pour la grille choisie -----
+        section(f"🎟️ Mes tickets — {esc(titre_grille(g))}")
         if ss.budget not in BUDGETS:
             ss.budget = 2
         st.radio("💶 Mon budget", BUDGETS, key="budget", horizontal=True, format_func=lambda b: f"{b} €")
         tous = {k: construire(g, k, ss.budget, ss.prix, ss.poids_cotes) for k in STRATEGIES}
         st.markdown('<div class="tk-wrap">' + "".join(html_ticket(k, g, r) for k, r in tous.items()) + "</div>",
                     unsafe_allow_html=True)
-        st.markdown(html_kpis([
-            (compte_a_rebours(g.get("limite")) and re.sub("<[^>]+>", "", compte_a_rebours(g.get("limite"))) or "—",
-             "avant validation", NUIT),
-            (str(len(g["matchs"])), "matchs", BLEU),
-            (f"{ss.budget} €", "budget", ORANGE),
-        ]), unsafe_allow_html=True)
-        section("🧾 Grille à recopier")
-        choix_s = st.radio("Quelle grille ?", list(STRATEGIES), horizontal=True, key="strat_ticket",
-                           format_func=lambda k: STRATEGIES[k]["nom"], label_visibility="collapsed")
-        st.markdown(html_grille(g, tous[choix_s]), unsafe_allow_html=True)
         with st.expander("📋 Texte à recopier au tabac — clique pour voir"):
+            choix_s = st.radio("Quelle grille ?", list(STRATEGIES), horizontal=True, key="strat_ticket",
+                               format_func=lambda k: STRATEGIES[k]["nom"])
             texte_t = "\n".join(f"{i + 1}. {m['dom']} - {m['ext']} : {t}"
                                 for i, (m, t) in enumerate(zip(g["matchs"], tous[choix_s]["textes"])))
-            st.code(f"{g['nom']} — {STRATEGIES[choix_s]['nom']}\n{texte_t}\nCoût : "
+            st.code(f"{titre_grille(g)} — {STRATEGIES[choix_s]['nom']}\n{texte_t}\nCoût : "
                     f"{fr(tous[choix_s]['cout'], 2)} €", language=None)
+
+    with st.expander("📖 Mode d'emploi — clique pour lire"):
+        st.markdown(
+            "- **Toutes les grilles d'un coup** : sur Pronosoft, menu Loto Foot → Pronostics, copie toute la page, "
+            "colle-la ici, clique. Chaque grille arrive avec sa date et son heure limite.\n"
+            "- Lignes acceptées aussi : `Nice - Toulouse`, `Nice vs Toulouse 1,85 3,40 4,20`, `21h00 Reims - Rouen`.\n"
+            "- **Bleu** = choix du robot, **rouge** = outsider, **vert** = double/triple ajouté par le budget.\n"
+            "- Le petit chiffre sous chaque case = probabilité en %. Le budget se règle sous ta grille choisie.\n"
+            "- Ajoute des cotes, des pronostics ou la forme dans 🧠 Consensus : le robot devient plus précis.")
+
+# =========================== Onglet 2 : Matchs du jour =========================== #
+with onglets[1]:
+    mj = ss.get("matchs_fdj") or {}
+    tous_m = mj.get("matchs", [])
+    if not tous_m:
+        st.warning("⚠️ Matchs du jour indisponibles pour l'instant"
+                   + (f" ({', '.join(mj.get('erreurs', []))})" if mj.get("erreurs") else "")
+                   + ". Clique 🔄 Actualiser les données plus tard.")
+        if mj.get("apercu"):
+            with st.expander("🛠️ Ce que l'appli a reçu (à m'envoyer en photo) — clique pour voir"):
+                st.text(mj["apercu"])
+    else:
+        du_jour_m = [m for m in tous_m if m.get("date") == jour.isoformat()]
+        if du_jour_m:
+            liste, titre_m = du_jour_m, "Matchs du jour"
+        else:
+            liste, titre_m = tous_m, "Prochains matchs"
+        st.caption(f"🔄 Matchs et cotes FDJ récupérés à {mj.get('heure', '?')} • {len(tous_m)} match(s).")
+        rech_m = st.text_input("🔎 Rechercher une équipe ou un pays", key="rech_matchs", placeholder="ex : Nice")
+        if rech_m:
+            r = norm(rech_m)
+            liste = [m for m in liste if r in norm(m["dom"] + " " + m["ext"] + " " + m["pays"] + " " + m["comp"])]
+        section(f"🏟️ {titre_m} — {len(liste)} match(s)")
+        st.markdown(f'<div class="lf-leg"><span style="--c:{BLEU}">Victoire conseillée</span>'
+                    f'<span style="--c:{ORANGE}">Nul conseillé</span><span style="--c:{VERT}">Double chance</span>'
+                    f'<span style="--c:#999">petit chiffre = % de chance</span></div>', unsafe_allow_html=True)
+        groupes: dict[tuple[str, str], list] = {}
+        for m in liste:
+            groupes.setdefault((m["pays"], m["comp"]), []).append(m)
+        for (pays, comp), ms in sorted(groupes.items(), key=lambda kv: (kv[0][0] != "France", kv[0][0], kv[0][1])):
+            libelle = f"{drapeau(pays)} {pays} — {comp} ({len(ms)})" if comp != pays else f"{drapeau(pays)} {pays} ({len(ms)})"
+            with st.expander(libelle, expanded=bool(rech_m)):
+                cartes = "".join(html_match(m) for m in sorted(ms, key=lambda x: x.get("heure") or ""))
+                st.markdown(f'<div class="mt-mur">{cartes}</div>', unsafe_allow_html=True)
 
 # =========================== Onglet 3 : Consensus =========================== #
 with onglets[2]:
@@ -1079,7 +1675,7 @@ with onglets[2]:
     if not g:
         st.info("Choisis d'abord une grille dans l'onglet 1.")
     else:
-        section(f"🧠 Consensus — {esc(g['nom'])}")
+        section(f"🧠 Consensus — {esc(titre_grille(g))}")
         txt = st.text_area("Colle ici : pronostics d'autres sites, cotes, répartition, forme des équipes…",
                            height=140, key="txt_consensus",
                            placeholder="Nice - Toulouse : 1N\nNice - Toulouse 1,85 3,40 4,20\nNice : VVNDV\n1 2 2 2 2 1 1 2")
@@ -1133,50 +1729,116 @@ with onglets[2]:
 
 # =========================== Onglet 4 : Résultats =========================== #
 with onglets[3]:
-    g = grille_par_id(ss.grille_choisie)
-    if not g:
-        st.info("Choisis d'abord une grille dans l'onglet 1.")
+    grilles = ss.donnees["grilles"]
+    # Grille par défaut : la dernière dont la validation est fermée, sinon la grille choisie
+    fermees = sorted([x for x in grilles if x.get("limite") and dt.datetime.fromisoformat(x["limite"]) < maintenant()],
+                     key=lambda x: x["limite"], reverse=True)
+    proposees = fermees + [x for x in grilles if x not in fermees]
+    if not proposees:
+        st.info("Aucune grille pour l'instant.")
     else:
-        section(f"🏁 Résultats — {esc(g['nom'])}")
-        txt_r = st.text_area("Colle les scores (page Résultats Pronosoft, ou « Nice - Toulouse 2-1 », "
-                             "ou l'ordre « 1 N 2 2 1 1 2 N »)", height=120, key="txt_res")
-        if st.button("🔎 Comparer avec mes grilles", type="primary"):
-            r, sc, nb = lire_resultats(g, txt_r)
-            if nb:
-                g["resultats"], g["scores"] = r, sc
-                sauver_donnees()
-                st.success(f"✅ {nb} résultat(s) lus.")
-            else:
-                st.warning("Aucun score reconnu. Exemple : Nice - Toulouse 2-1")
-        resultats = g.get("resultats")
-        if resultats and any(resultats):
-            tous = {k: construire(g, k, ss.budget, ss.prix, ss.poids_cotes) for k in STRATEGIES}
-            kpis = []
+        ids_r = [x["id"] for x in proposees]
+        ss.setdefault("grille_res", ids_r[0])
+        if ss.grille_res not in ids_r:
+            ss.grille_res = ids_r[0]
+        st.selectbox("Grille", ids_r, key="grille_res", label_visibility="collapsed",
+                     format_func=lambda k: f"{titre_grille(grille_par_id(k))} • {nb_matchs_txt(grille_par_id(k))}")
+        g = grille_par_id(ss.grille_res)
+
+        # ----- 1re ligne : résultat de la grille du jour -----
+        section(f"🏁 Résultat — {esc(titre_grille(g))}")
+        with st.spinner("Recherche des scores…"):
+            nb_finis = maj_resultats_auto(g)
+        resultats = g.get("resultats") or [None] * len(g["matchs"])
+        rapport = rapports_fdj().get(g.get("nom", ""))
+        tous = {k: construire(g, k, ss.budget, ss.prix, ss.poids_cotes) for k in STRATEGIES}
+        kpis = [(f"{nb_finis}/{len(g['matchs'])}", "matchs terminés", NUIT)]
+        for k, r in tous.items():
+            justes = sum(1 for i, t in enumerate(r["textes"]) if resultats[i] and resultats[i] in t)
+            kpis.append((f"{justes}/{nb_finis}" if nb_finis else "—", STRATEGIES[k]["nom"], STRATEGIES[k]["couleur"]))
+        if rapport:
+            kpis.append((rapport.split(" : ", 1)[1].split(" (")[0], f"Rapport FDJ {rapport.split(' : ')[0]}", ORANGE))
+        st.markdown(html_kpis(kpis), unsafe_allow_html=True)
+        voir = st.radio("Voir", list(STRATEGIES), horizontal=True, key="strat_res",
+                        format_func=lambda k: STRATEGIES[k]["nom"], label_visibility="collapsed")
+        st.markdown('<div class="lf-mur">' + html_grille(g, tous[voir], resultats) + '</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="lf-leg"><span style="--c:{VERT}">Équipe gagnante</span>'
+                    f'<span style="--c:{ROUGE}">Équipe perdante</span><span style="--c:{ORANGE}">Match nul</span>'
+                    f'<span style="--c:#ccc">Pas encore joué</span><span style="--c:#FFC107">Bon résultat</span></div>',
+                    unsafe_allow_html=True)
+        if nb_finis < len(g["matchs"]):
+            st.caption(f"⏳ {len(g['matchs']) - nb_finis} match(s) pas encore joué(s) : la grille se complète toute "
+                       "seule au fil des jours (clique 🔄 Actualiser).")
+
+        if nb_finis and st.button("💾 Enregistrer", type="primary"):
+            h = ss.historique
+            h = h[h["grille_id"] != g["id"]] if len(h) else h
+            lignes_h = []
             for k, r in tous.items():
-                justes = sum(1 for i, t in enumerate(r["textes"]) if resultats[i] and resultats[i] in t)
-                connus = sum(1 for x in resultats if x)
-                kpis.append((f"{justes}/{connus}", STRATEGIES[k]["nom"], STRATEGIES[k]["couleur"]))
-            st.markdown(html_kpis(kpis), unsafe_allow_html=True)
-            voir = st.radio("Voir", list(STRATEGIES), horizontal=True, key="strat_res",
-                            format_func=lambda k: STRATEGIES[k]["nom"], label_visibility="collapsed")
-            st.markdown(html_grille(g, tous[voir], resultats), unsafe_allow_html=True)
-            if st.button("💾 Enregistrer", type="primary"):
-                h = ss.historique
-                h = h[h["grille_id"] != g["id"]] if len(h) else h
-                lignes_h = []
-                for k, r in tous.items():
-                    for i, m in enumerate(g["matchs"]):
-                        if not resultats[i]:
-                            continue
-                        lignes_h.append({
-                            "date": g["jour"], "grille_id": g["id"], "grille": g["nom"], "type": g["type"],
-                            "strategie": k, "budget": ss.budget, "cout": fr(r["cout"], 2), "num": i + 1,
-                            "match": f'{m["dom"]} - {m["ext"]}', "choix": r["textes"][i],
-                            "score": (g.get("scores") or [None] * len(g["matchs"]))[i] or "",
-                            "resultat": resultats[i], "juste": int(resultats[i] in r["textes"][i])})
-                ss.historique = pd.concat([h, pd.DataFrame(lignes_h, dtype=str)], ignore_index=True)
-                sauver_historique()
-                st.success("💾 Enregistré dans ton historique. Pense à le télécharger !")
+                for i, m in enumerate(g["matchs"]):
+                    if not resultats[i]:
+                        continue
+                    lignes_h.append({
+                        "date": g["jour"], "grille_id": g["id"], "grille": titre_grille(g), "type": nb_matchs_txt(g),
+                        "strategie": k, "budget": ss.budget, "cout": fr(r["cout"], 2), "num": i + 1,
+                        "match": f'{m["dom"]} - {m["ext"]}', "choix": r["textes"][i],
+                        "score": (g.get("scores") or [None] * len(g["matchs"]))[i] or "",
+                        "resultat": resultats[i], "juste": int(resultats[i] in r["textes"][i])})
+            ss.historique = pd.concat([h, pd.DataFrame(lignes_h, dtype=str)], ignore_index=True)
+            sauver_historique()
+            st.success("💾 Enregistré dans ton historique. Pense à le télécharger !")
+
+        # ----- 2e ligne : résultat d'un match -----
+        section("⚽ Résultat d'un match")
+        candidats = []
+        for m in g["matchs"]:
+            candidats.append(("g", m, jours_grille(g)))
+        for m in (ss.get("matchs_fdj") or {}).get("matchs", []):
+            candidats.append(("j", m, [m["date"]] if m["date"] <= maintenant().date().isoformat() else []))
+        vus_c, uniques = set(), []
+        for c in candidats:
+            cle = (norm(c[1]["dom"]), norm(c[1]["ext"]))
+            if cle not in vus_c:
+                vus_c.add(cle)
+                uniques.append(c)
+        choix_m = st.selectbox("Choisis un match", list(range(len(uniques))), index=None,
+                               placeholder="👉 Touche ici pour choisir un match",
+                               format_func=lambda i: f'{uniques[i][1]["dom"]} – {uniques[i][1]["ext"]}',
+                               key="match_res", label_visibility="collapsed")
+        if choix_m is not None:
+            source, m, jours_m = uniques[choix_m]
+            if source == "g":
+                i = g["matchs"].index(m)
+                if resultats[i]:
+                    info = {"etat": "fini", "score": (g.get("scores") or [None] * len(g["matchs"]))[i],
+                            "res": resultats[i], "txt": "Terminé"}
+                else:
+                    info = lire_score(trouver_score(m["dom"], m["ext"], jours_m)) if jours_m else lire_score(None)
+                choix_txt = tous["logique"]["textes"][i]
+            else:
+                info = lire_score(trouver_score(m["dom"], m["ext"], jours_m)) if jours_m else \
+                    {"etat": "a_venir", "score": None, "res": None, "txt": f"Pas encore joué ({m.get('heure') or ''})"}
+                choix_txt = choix_robot(m)
+            if info["etat"] == "inconnu" and not jours_m:
+                info["txt"] = "Pas encore joué"
+            st.markdown(html_resultat_match(m, info, choix_txt), unsafe_allow_html=True)
+            if st.button("✖ Fermer", key="fermer_res"):
+                del ss["match_res"]
+                st.rerun()
+
+        # ----- Secours + historique -----
+        with st.expander("✍️ Corriger ou coller des résultats (secours) — clique pour ouvrir"):
+            txt_r = st.text_area("Scores : « Nice - Toulouse 2-1 » ou l'ordre « 1 N 2 2 1 1 2 N »", height=100,
+                                 key="txt_res")
+            if st.button("🔎 Comparer avec mes grilles"):
+                r, sc, nb = lire_resultats(g, txt_r)
+                if nb:
+                    g["resultats"], g["scores"] = r, sc
+                    sauver_donnees()
+                    st.success(f"✅ {nb} résultat(s) lus.")
+                    st.rerun()
+                else:
+                    st.warning("Aucun score reconnu. Exemple : Nice - Toulouse 2-1")
         h = ss.historique
         st.download_button("⬇️ Télécharger mon historique (.csv)", h.to_csv(sep=";", index=False).encode("utf-8-sig"),
                            file_name="kamusona_smartprono_historique.csv", mime="text/csv", type="primary")
