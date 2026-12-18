@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import difflib
+import hashlib
 import html
 import io
 import json
@@ -27,12 +28,14 @@ from bs4 import BeautifulSoup
 # --------------------------------------------------------------------------- #
 #  Réglages généraux
 # --------------------------------------------------------------------------- #
-APP_NOM = "Kamusona SmartProno"
+APP_NOM = "Kamusona SmartProno V2 PRO"
+VERSION_MOTEUR = "v2.0-p0"
 SIGNATURE = "Coach Kamusona"
 TZ = ZoneInfo("Europe/Paris")
 DOSSIER = Path(__file__).resolve().parent
 FICHIER_DONNEES = DOSSIER / "kamusona_smartprono_donnees.json"
-FICHIER_HISTO = DOSSIER / "kamusona_smartprono_historique.csv"
+FICHIER_HISTO = DOSSIER / "kamusona_smartprono_historique.csv"      # ancien format V1 (lecture seule)
+FICHIER_TICKETS = DOSSIER / "kamusona_smartprono_tickets.csv"
 
 BLEU, ROUGE, VERT = "#1565C0", "#D62828", "#0E8A4F"
 ORANGE, VIOLET, ROSE, NUIT = "#EF6C00", "#6A1B9A", "#C2185B", "#1A237E"
@@ -152,7 +155,7 @@ def niveau_equipe(nom: str) -> tuple[int, bool]:
     cle = " ".join(utiles)
     if cle in NIVEAUX:
         return NIVEAUX[cle], True
-    return 1450, False
+    return 1500, False   # inconnue : neutre, et signalée comme non identifiée (P0-10)
 
 
 def fr(x: float, d: int = 1) -> str:
@@ -510,10 +513,16 @@ def synchroniser_fdj(donnees: dict) -> dict:
             donnees["grilles"].insert(0, g)
             ajout += 1
             continue
-        if len(g["matchs"]) == len(x["matchs"]):
+        identiques = len(g["matchs"]) == len(x["matchs"]) and all(
+            score_nom(m["dom"], nm["dom"]) >= 0.8 and score_nom(m["ext"], nm["ext"]) >= 0.8
+            for m, nm in zip(g["matchs"], x["matchs"]))
+        if identiques:
             for m, nm in zip(g["matchs"], x["matchs"]):
                 if nm.get("repartition"):
                     m["repartition"] = nm["repartition"]
+            g.pop("alerte", None)
+        else:   # ordre ou équipes différents : on ne décale rien, on signale (P0-05)
+            g["alerte"] = "La FDJ a modifié cette grille (ordre ou équipes) : données non transférées, à vérifier."
         if x["limite"]:
             g["limite"] = x["limite"].isoformat()
             g["jour"] = x["limite"].date().isoformat()
@@ -732,11 +741,8 @@ def recuperer_matchs_fdj() -> dict:
     # Les cotes FDJ viennent compléter les grands matchs quand la FDJ les propose
     restants = []
     for m in fdj:
-        cible = None
-        for gm in grands:
-            if gm["date"] == m["date"] and ressemblance(m["dom"], gm["dom"]) + ressemblance(m["ext"], gm["ext"]) >= 1.45:
-                cible = gm
-                break
+        cible = meilleur_unique([(ressemblance(m["dom"], gm["dom"]) + ressemblance(m["ext"], gm["ext"]), gm)
+                                 for gm in grands if gm["date"] == m["date"]], 1.6)
         if cible:
             cible["cotes"], cible["repartition"] = m["cotes"], m.get("repartition")
         else:
@@ -748,8 +754,8 @@ def recuperer_matchs_fdj() -> dict:
 
 
 def html_match(m: dict) -> str:
-    x = probas_match({"dom": m["dom"], "ext": m["ext"], "cotes": m.get("cotes"), "repartition": m.get("repartition")},
-                     st.session_state.poids_cotes)
+    x = probas_match({"dom": m["dom"], "ext": m["ext"], "cotes": cotes_valides(m.get("cotes")),
+                      "repartition": m.get("repartition")}, st.session_state.poids_cotes)
     p = x["p"]
     ordre = sorted(range(3), key=lambda k: -p[k])
     top, sec = ordre[0], ordre[1]
@@ -771,7 +777,8 @@ def html_match(m: dict) -> str:
     return (f'<div class="mt"><div class="mt-h"><span>{esc(m["comp"])}</span><span>⏰ {esc(m.get("heure") or "—")}</span></div>'
             f'<div class="mt-eq"><span>{esc(m["dom"])}</span><i>vs</i><span>{esc(m["ext"])}</span></div>'
             f'<div class="mt-c">{"".join(cases)}</div>'
-            f'<div class="mt-ia">🤖 Kamusona : <b>{esc(conseil)}</b> ({round(p[top] * 100)} %)</div></div>')
+            f'<div class="mt-ia">🤖 Kamusona : <b>{esc(conseil)}</b> ({round(p[top] * 100)} %) '
+            f'<span style="opacity:.7">• fiabilité {x["fiab"]}/100</span></div></div>')
 
 
 # --------------------------------------------------------------------------- #
@@ -833,15 +840,21 @@ def scores_du_jour(jour_iso: str) -> list[dict]:
 
 
 def trouver_score(dom: str, ext: str, jours: list[str]) -> dict | None:
-    meilleur, choix = 0.0, None
+    cands = []
     for j in jours:
         for ev in scores_du_jour(j):
             sd = max(ressemblance(dom, x) for x in ev["dom"] if x)
             se = max(ressemblance(ext, x) for x in ev["ext"] if x)
-            s = sd + se
-            if min(sd, se) >= 0.6 and s > meilleur and s >= 1.45:
-                meilleur, choix = s, ev
-    return choix
+            if min(sd, se) >= 0.6:
+                cands.append((sd + se, ev))
+    # le même match peut apparaître sur deux jours (fuseaux) : dédoublonner par équipes
+    vus, uniques = set(), []
+    for sc, ev in sorted(cands, key=lambda x: -x[0]):
+        cle = (ev["dom"][0], ev["ext"][0])
+        if cle not in vus:
+            vus.add(cle)
+            uniques.append((sc, ev))
+    return meilleur_unique(uniques, 1.45)
 
 
 def lire_score(ev: dict | None) -> dict:
@@ -850,7 +863,8 @@ def lire_score(ev: dict | None) -> dict:
         return {"etat": "inconnu", "score": None, "res": None, "txt": "Score introuvable"}
     det = (ev["detail"] + " " + ev["description"]).lower()
     if "postpon" in det or "cancel" in det or "report" in det:
-        return {"etat": "reporte", "score": None, "res": None, "txt": "Match reporté"}
+        return {"etat": "reporte", "score": None, "res": None,
+                "txt": "Match reporté ou annulé : règlement officiel FDJ à vérifier"}
     score = f'{ev["bd"]}-{ev["be"]}'
     if ev["fini"]:
         if any(k in det for k in ("aet", "pen", "extra")):
@@ -864,7 +878,7 @@ def lire_score(ev: dict | None) -> dict:
 
 def jours_grille(g: dict) -> list[str]:
     base = dt.date.fromisoformat(g["jour"])
-    return [(base + dt.timedelta(days=k)).isoformat() for k in range(0, 4)
+    return [(base + dt.timedelta(days=k)).isoformat() for k in range(-1, 5)
             if base + dt.timedelta(days=k) <= maintenant().date()]
 
 
@@ -890,7 +904,7 @@ def maj_resultats_auto(g: dict) -> int:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def rapports_fdj() -> dict:
-    """{'Loto Foot 8 n°175': '8/8 : 61,00 € (1110 gagnants)'} depuis la page résultats FDJ."""
+    """{'Loto Foot 8 n°175': {'montant_c': 6100, 'gagnants': 1110, 'texte': '8/8 : 61,00 € (1110 gagnants)'}}."""
     try:
         r = requests.get(PAGE_RAPPORTS_FDJ, headers=ENTETES_HTTP, timeout=12)
         r.raise_for_status()
@@ -899,13 +913,36 @@ def rapports_fdj() -> dict:
         return {}
     out = {}
     for m in re.finditer(r"LF\s*(7|8|12|15)\s*N\s*°\s*(\d+).{0,80}?Rang 1\s*\(\s*([\d\s]+?)\s*gagnants?"
-                         r"\s*:?\s*([\d\s]+,\d{2}\s*€)?", plat):
+                         r"\s*:?\s*([\d\s]+,\d{2})?\s*€?", plat):
         n, num, nb, montant = m.groups()
-        nb = nb.replace(" ", "")
-        txt = f"{n}/{n} : {montant.strip()} ({nb} gagnant{'s' if nb not in ('0', '1') else ''})" if montant \
-            else f"{n}/{n} : aucun gagnant"
-        out[f"Loto Foot {n} n°{num}"] = txt
+        nb = int(nb.replace(" ", ""))
+        montant_c = int(montant.replace(" ", "").replace(",", "")) if montant else (0 if nb == 0 else None)
+        texte = (f"{n}/{n} : {fr(montant_c / 100, 2)} € ({nb} gagnant{'s' if nb > 1 else ''})" if montant_c
+                 else f"{n}/{n} : aucun gagnant")
+        out[f"Loto Foot {n} n°{num}"] = {"montant_c": montant_c, "gagnants": nb, "texte": texte, "rang": 1,
+                                         "lu_le": maintenant().isoformat()}
     return out
+
+
+def enrichir_grilles(grilles: list[dict], matchs: list[dict]) -> int:
+    """Copie les cotes FDJ des matchs du jour vers les grilles ouvertes, seulement si l'association est sûre."""
+    avec_cotes = [x for x in matchs if cotes_valides(x.get("cotes"))]
+    n = 0
+    for g in grilles:
+        if grille_fermee(g):
+            continue
+        base = dt.date.fromisoformat(g["jour"])
+        for m in g["matchs"]:
+            cands = []
+            for x in avec_cotes:
+                d = dt.date.fromisoformat(x["date"])
+                if -1 <= (d - base).days <= 4:
+                    cands.append((ressemblance(m["dom"], x["dom"]) + ressemblance(m["ext"], x["ext"]), x))
+            x = meilleur_unique(cands, 1.6)
+            if x and m.get("cotes_fdj") != x["cotes"]:
+                m["cotes_fdj"], m["cotes_lu_le"] = x["cotes"], maintenant().isoformat()
+                n += 1
+    return n
 
 
 def choix_robot(m: dict) -> str:
@@ -968,39 +1005,246 @@ def charger_donnees() -> dict:
         try:
             d = json.loads(FICHIER_DONNEES.read_text(encoding="utf-8"))
             if isinstance(d, dict) and isinstance(d.get("grilles"), list):
+                d.setdefault("reglages", {})
                 return d
         except (OSError, json.JSONDecodeError):
-            pass
-    return {"grilles": []}
+            # P0-14 : fichier abîmé → copie de secours, jamais d'effacement silencieux
+            try:
+                FICHIER_DONNEES.replace(FICHIER_DONNEES.with_suffix(f".abime-{maintenant():%Y%m%d%H%M%S}.json"))
+            except OSError:
+                pass
+            st.session_state["erreur_stockage"] = "Le fichier de données était abîmé : une copie a été mise de côté."
+    return {"grilles": [], "reglages": {}}
 
 
-def sauver_donnees() -> None:
+def ecrire_atomique(chemin: Path, contenu: str, enc: str = "utf-8") -> bool:
+    """Écriture sûre (fichier temporaire puis remplacement). En cas d'échec : message visible (P0-14)."""
     try:
-        tmp = FICHIER_DONNEES.with_suffix(".tmp")
-        tmp.write_text(json.dumps(st.session_state.donnees, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(FICHIER_DONNEES)
-    except OSError:
-        pass
+        tmp = chemin.with_suffix(chemin.suffix + ".tmp")
+        tmp.write_text(contenu, encoding=enc)
+        tmp.replace(chemin)
+        return True
+    except OSError as e:
+        st.session_state["erreur_stockage"] = f"Impossible d'enregistrer {chemin.name} ({e}). Télécharge ton historique."
+        return False
+
+
+def sauver_donnees() -> bool:
+    return ecrire_atomique(FICHIER_DONNEES, json.dumps(st.session_state.donnees, ensure_ascii=False, indent=1))
 
 
 def charger_historique() -> pd.DataFrame:
+    """Ancien historique V1 : conservé en lecture seule, marqué « non vérifiable » (MIG-02)."""
     if FICHIER_HISTO.exists():
         try:
             return pd.read_csv(FICHIER_HISTO, sep=";", dtype=str)
         except Exception:
             pass
-    return pd.DataFrame(columns=COLONNES_HISTO)
+    return pd.DataFrame()
 
 
-COLONNES_HISTO = ["date", "grille_id", "grille", "type", "strategie", "budget", "cout", "num", "match",
-                  "choix", "score", "resultat", "juste"]
+# ----------------------------- Tickets réellement joués ----------------------------- #
+COLONNES_TICKETS = ["ticket_id", "cree", "grille_id", "grille_officielle", "grille", "type", "strategie",
+                    "selections", "nb_comb", "prix_c", "mise_c", "snapshot_version", "gain_c", "gain_source"]
+COLONNES_ENTIERES = ["nb_comb", "prix_c", "mise_c"]
 
 
-def sauver_historique() -> None:
+def neutraliser_csv(v) -> str:
+    """Empêche l'injection de formules dans Excel (P0-15)."""
+    v = "" if v is None or (isinstance(v, float) and math.isnan(v)) else str(v)
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
+def charger_tickets() -> pd.DataFrame:
+    if FICHIER_TICKETS.exists():
+        try:
+            df = pd.read_csv(FICHIER_TICKETS, sep=";", dtype=str, keep_default_na=False)
+            if set(COLONNES_TICKETS) <= set(df.columns):
+                return df[COLONNES_TICKETS]
+        except Exception:
+            st.session_state["erreur_stockage"] = "Fichier des tickets illisible : recharge ta sauvegarde .csv."
+    return pd.DataFrame(columns=COLONNES_TICKETS)
+
+
+def tickets_csv(df: pd.DataFrame) -> str:
+    propre = df[COLONNES_TICKETS].copy()
+    for c in propre.columns:
+        propre[c] = propre[c].map(neutraliser_csv)
+    return propre.to_csv(sep=";", index=False)
+
+
+def sauver_tickets() -> bool:
+    return ecrire_atomique(FICHIER_TICKETS, tickets_csv(st.session_state.tickets))
+
+
+def importer_tickets(brut: str) -> dict:
+    """Import contrôlé et idempotent : un ticket déjà présent (même ID) n'est jamais dupliqué (P0-15, T15)."""
     try:
-        st.session_state.historique.to_csv(FICHIER_HISTO, sep=";", index=False)
-    except OSError:
-        pass
+        df = pd.read_csv(io.StringIO(brut), sep=";", dtype=str, keep_default_na=False)
+    except Exception:
+        return {"ok": 0, "rejet": 0, "doublon": 0, "erreur": "fichier illisible"}
+    if not set(COLONNES_TICKETS) <= set(df.columns):
+        return {"ok": 0, "rejet": 0, "doublon": 0, "erreur": "colonnes manquantes (ce n'est pas un export tickets V2)"}
+    existants = set(st.session_state.tickets["ticket_id"])
+    bons, rejet, doublon = [], 0, 0
+    for _, r in df[COLONNES_TICKETS].iterrows():
+        r = {k: str(v).lstrip("'") for k, v in r.items()}
+        try:
+            assert re.fullmatch(r"[0-9a-f]{6,32}", r["ticket_id"])
+            for c in COLONNES_ENTIERES:
+                assert int(r[c]) >= 0
+            sels = r["selections"].split("|")
+            assert sels and all(re.fullmatch(r"(1?N?2?)", x) and x for x in sels)
+            assert int(r["nb_comb"]) == math.prod(len(x) for x in sels)
+            dt.datetime.fromisoformat(r["cree"])
+            if r["gain_c"]:
+                assert int(r["gain_c"]) >= 0
+        except (AssertionError, ValueError, KeyError):
+            rejet += 1
+            continue
+        if r["ticket_id"] in existants:
+            doublon += 1
+            continue
+        existants.add(r["ticket_id"])
+        bons.append(r)
+    if bons:
+        st.session_state.tickets = pd.concat([st.session_state.tickets, pd.DataFrame(bons, dtype=str)],
+                                             ignore_index=True)
+        sauver_tickets()
+    return {"ok": len(bons), "rejet": rejet, "doublon": doublon, "erreur": ""}
+
+
+# ----------------------------- Plafonds de dépenses (P0) ----------------------------- #
+def reglages() -> dict:
+    r = st.session_state.donnees.setdefault("reglages", {})
+    for cle in ("plafond_jour_c", "plafond_semaine_c", "plafond_mois_c"):
+        r.setdefault(cle, 0)
+    r.setdefault("pause", False)
+    r.setdefault("en_attente", {})
+    # hausse demandée il y a plus de 24 h → appliquée
+    for cle, (val, effet) in list(r["en_attente"].items()):
+        if maintenant() >= dt.datetime.fromisoformat(effet):
+            r[cle] = val
+            del r["en_attente"][cle]
+    return r
+
+
+def modifier_plafond(cle: str, nouveau_c: int) -> str:
+    r = reglages()
+    if nouveau_c <= r[cle]:
+        r[cle] = nouveau_c
+        r["en_attente"].pop(cle, None)
+        return "appliqué tout de suite"
+    effet = maintenant() + dt.timedelta(hours=24)
+    r["en_attente"][cle] = (nouveau_c, effet.isoformat())
+    return f"hausse appliquée dans 24 h (le {effet:%d/%m à %Hh%M}) — temps de réflexion"
+
+
+def depenses_c() -> dict:
+    t = st.session_state.tickets
+    if not len(t):
+        return {"jour": 0, "semaine": 0, "mois": 0}
+    auj = maintenant()
+    out = {"jour": 0, "semaine": 0, "mois": 0}
+    for _, r in t.iterrows():
+        d = dt.datetime.fromisoformat(r["cree"])
+        m = int(r["mise_c"])
+        if d.date() == auj.date():
+            out["jour"] += m
+        if d.isocalendar()[:2] == auj.isocalendar()[:2]:
+            out["semaine"] += m
+        if (d.year, d.month) == (auj.year, auj.month):
+            out["mois"] += m
+    return out
+
+
+def controle_ticket(mise_c: int) -> str | None:
+    """Renvoie la raison du refus, ou None si le ticket réel peut être confirmé."""
+    r = reglages()
+    if r["pause"]:
+        return "Mode pause activé (⚙️ Réglages)."
+    if not (r["plafond_jour_c"] and r["plafond_semaine_c"] and r["plafond_mois_c"]):
+        return "Pour suivre tes vrais tickets, règle d'abord tes plafonds jour / semaine / mois dans ⚙️ Réglages."
+    if mise_c <= 0:
+        return "Budget inférieur au prix d'une combinaison."
+    dep = depenses_c()
+    for per, cle in (("jour", "plafond_jour_c"), ("semaine", "plafond_semaine_c"), ("mois", "plafond_mois_c")):
+        if dep[per] + mise_c > r[cle]:
+            return f"Plafond du {per} atteint ({fr(dep[per] / 100, 2)} € déjà joués sur {fr(r[cle] / 100, 2)} €)."
+    return None
+
+
+# ----------------------------- Snapshots des pronostics (P0-01) ----------------------------- #
+def figer_pronostics(g: dict, budget: float, prix: float, poids_cotes: float) -> bool:
+    """Avant la clôture, enregistre les probabilités et les choix de chaque stratégie.
+    Après la clôture, plus rien ne bouge : Résultats et Bilan lisent ce snapshot."""
+    if not g.get("limite") or maintenant() >= dt.datetime.fromisoformat(g["limite"]):
+        return False
+    strat, P = {}, None
+    for k in STRATEGIES:
+        r = construire(g, k, budget, prix, poids_cotes)
+        P = r["P"]
+        strat[k] = {"textes": r["textes"], "nb": r["nb"], "cout_c": r["cout_c"], "impossible": r["impossible"],
+                    "base": r["base"], "surprise": r["surprise"], "chance": round(r["chance"], 8)}
+    contenu = {"strategies": strat, "p": [[round(x, 4) for x in X["p"]] for X in P],
+               "fiab": [X["fiab"] for X in P], "budget": budget, "prix": prix}
+    h = hashlib.sha1(json.dumps(contenu, sort_keys=True).encode()).hexdigest()[:12]
+    ancien = g.get("snapshot") or {}
+    if ancien.get("hash") == h:
+        return False
+    g["snapshot"] = {**contenu, "hash": h, "cree": maintenant().isoformat(),
+                     "version": int(ancien.get("version", 0)) + 1, "moteur": VERSION_MOTEUR}
+    return True
+
+
+def res_depuis_snapshot(g: dict, k: str) -> dict | None:
+    """Reconstruit l'affichage d'une stratégie à partir du snapshot figé (aucun recalcul du moteur)."""
+    snap = g.get("snapshot")
+    if not snap or k not in snap.get("strategies", {}) or len(snap.get("p", [])) != len(g["matchs"]):
+        return None
+    st_ = snap["strategies"][k]
+    choix = [[ISSUES.index(c) for c in t] for t in st_["textes"]]
+    tailles = [len(c) for c in choix]
+    return {"P": [{"p": p} for p in snap["p"]], "choix": choix, "textes": st_["textes"],
+            "base": st_.get("base") or [c[0] for c in choix],
+            "surprise": st_.get("surprise") or [False] * len(choix), "nb": st_["nb"],
+            "cout": st_["cout_c"] / 100, "cout_c": st_["cout_c"], "chance": st_.get("chance", 0.0),
+            "simples": tailles.count(1), "doubles": tailles.count(2), "triples": tailles.count(3),
+            "impossible": st_.get("impossible", False)}
+
+
+def grille_fermee(g: dict) -> bool:
+    return bool(g.get("limite")) and maintenant() >= dt.datetime.fromisoformat(g["limite"])
+
+
+# ----------------------------- Règlement d'un ticket ----------------------------- #
+def regler_ticket(t: dict, g: dict | None, rapports: dict) -> dict:
+    sels = t["selections"].split("|")
+    n = len(sels)
+    res = (g or {}).get("resultats") or [None] * n
+    if len(res) != n:
+        res = [None] * n
+    regles = sum(1 for x in res if x)
+    justes = sum(1 for i, x in enumerate(res) if x and x in sels[i])
+    complet = regles == n
+    parfait = complet and justes == n   # P0-02 : parfaite seulement si TOUT est réglé et juste
+    gain_c = int(t["gain_c"]) if str(t.get("gain_c", "")).strip() else None
+    source = t.get("gain_source", "")
+    if gain_c is None and parfait:
+        rap = rapports.get(t.get("grille_officielle", ""))
+        if rap and rap.get("montant_c") is not None:
+            gain_c = rap["montant_c"] * int(t["prix_c"]) // 100   # 1 combinaison gagnante au rang 1
+            source = "Rapport FDJ rang 1"
+    if not complet:
+        statut = "en cours"
+    elif gain_c is not None:
+        statut = "gagné" if gain_c > 0 else "perdu"
+    elif parfait:
+        statut = "parfait — gain à confirmer"
+    else:
+        statut = "à régler"
+    return {"regles": regles, "justes": justes, "n": n, "complet": complet, "parfait": parfait,
+            "gain_c": gain_c, "source": source, "statut": statut}
 
 
 def titre_grille(g: dict) -> str:
@@ -1056,34 +1300,93 @@ def normaliser(v: list[float]) -> list[float]:
     return [x / s for x in v] if s > 0 else [1 / 3] * 3
 
 
+def cotes_valides(c) -> list[float] | None:
+    """3 cotes décimales finies et strictement supérieures à 1, sinon None (P0-04)."""
+    if not isinstance(c, (list, tuple)) or len(c) != 3:
+        return None
+    try:
+        v = [float(x) for x in c]
+    except (TypeError, ValueError):
+        return None
+    return v if all(math.isfinite(x) and x > 1.0 for x in v) else None
+
+
+def proportions_valides(r) -> list[float] | None:
+    if not isinstance(r, (list, tuple)) or len(r) != 3:
+        return None
+    try:
+        v = [float(x) for x in r]
+    except (TypeError, ValueError):
+        return None
+    return normaliser(v) if all(math.isfinite(x) and x >= 0 for x in v) and sum(v) > 0 else None
+
+
+def proba_marche(c: list[float]) -> list[float]:
+    """q = 1/c ; p = q / somme(q) : retire la marge proportionnellement (≠ probabilité vraie)."""
+    q = [1 / x for x in c]
+    return [x / sum(q) for x in q]
+
+
+PRIOR_LIGUE = [0.45, 0.27, 0.28]   # repère moyen 1/N/2 quand aucune donnée : affiché comme « prior »
+
+
 def probas_match(m: dict, poids_cotes: float) -> dict:
-    sources, poids, vecteurs = [], [], []
-    p_niv, connu = proba_niveau(m)
-    p_cotes = normaliser([1 / c for c in m["cotes"]]) if m.get("cotes") and len(m["cotes"]) == 3 else None
-    if p_cotes:
-        vecteurs.append(p_cotes); poids.append(poids_cotes); sources.append("cotes")
-    vecteurs.append(p_niv)
-    poids.append(0.15 if p_cotes else (0.55 if connu else 0.25))
-    sources.append("forme" if (m.get("forme_dom") or m.get("forme_ext")) else "niveau")
+    """Probabilités sportives 1/N/2. La répartition des joueurs n'entre PAS dans le calcul (P0-08) :
+    elle sert seulement à mesurer la popularité (stratégie Surprises)."""
+    vecteurs: dict[str, list[float]] = {}
+    poids: dict[str, float] = {}
+    c = cotes_valides(m.get("cotes_fdj")) or cotes_valides(m.get("cotes"))
+    p_marche = proba_marche(c) if c else None
+    if p_marche:
+        vecteurs["Marché (cotes)"], poids["Marché (cotes)"] = p_marche, poids_cotes
+    _, ok_d = niveau_equipe(m["dom"])
+    _, ok_e = niveau_equipe(m["ext"])
+    p_niv, _ = proba_niveau(m)
+    nb_connus = int(ok_d) + int(ok_e)
+    if nb_connus:
+        cle = "Niveau + forme" if (m.get("forme_dom") or m.get("forme_ext")) else "Niveau des équipes"
+        vecteurs[cle] = p_niv
+        poids[cle] = (0.25 if nb_connus == 2 else 0.10) if p_marche else (1.0 if nb_connus == 2 else 0.6)
     votes = m.get("votes") or [0, 0, 0]
-    nb_avis = m.get("sources", 0)
-    if sum(votes) > 0:
-        vecteurs.append(normaliser([v + 0.4 for v in votes]))
-        poids.append(0.30 * min(1.0, nb_avis / 3) + 0.05)
-        sources.append(f"consensus ({nb_avis})")
-    p_rep = normaliser(m["repartition"]) if m.get("repartition") else None
-    if p_rep:
-        vecteurs.append(p_rep); poids.append(0.10 if p_cotes else 0.35); sources.append("répartition FDJ")
-    total = sum(poids)
-    p = [sum(w * v[k] for w, v in zip(poids, vecteurs)) / total for k in range(3)]
-    p = normaliser(p)
-    pop = p_rep or p_cotes or p
-    return {"p": p, "pop": pop, "sources": sources, "connu": connu or bool(p_cotes) or sum(votes) > 0}
+    nb_avis = int(m.get("sources", 0) or 0)
+    if sum(votes) > 0 and nb_avis:
+        vecteurs["Consensus"] = normaliser([v + 0.4 for v in votes])
+        poids["Consensus"] = min(0.15, 0.05 * nb_avis)
+    prior = not vecteurs
+    if prior:
+        vecteurs["Prior moyen (aucune donnée)"], poids["Prior moyen (aucune donnée)"] = PRIOR_LIGUE, 1.0
+    total = sum(poids.values())
+    poids_eff = {k: w / total for k, w in poids.items()}
+    p = normaliser([sum(poids_eff[k] * vecteurs[k][i] for k in vecteurs) for i in range(3)])
+    # popularité (joueurs FDJ, sinon marché, sinon le robot lui-même)
+    pop = proportions_valides(m.get("repartition")) or proportions_valides(m.get("repartition_cons")) \
+        or p_marche or p
+    # Fiabilité (≠ chance) : couverture, fraîcheur, concordance, identification
+    couverture = (0.6 if p_marche else 0) + (0.25 if nb_connus == 2 else 0.1 * nb_connus) + (0.15 if "Consensus" in poids else 0)
+    fraicheur = 1.0 if p_marche else 0.5
+    if p_marche and nb_connus:
+        concordance = max(0.0, 1 - 2 * max(abs(a - b) for a, b in zip(p_marche, p_niv)))
+    else:
+        concordance = 0.5
+    identification = nb_connus / 2
+    fiab = round(100 * (0.40 * min(1, couverture) + 0.25 * fraicheur + 0.20 * concordance + 0.15 * identification))
+    if prior:
+        fiab = min(fiab, 20)
+    return {"p": p, "pop": pop, "sources": list(poids_eff), "poids": poids_eff, "connu": not prior,
+            "fiab": fiab, "prior": prior}
+
+
+def fiab_txt(f: int) -> str:
+    return "bonne" if f >= 80 else ("limitée" if f >= 50 else "insuffisante")
 
 
 # --------------------------------------------------------------------------- #
 #  Construction des grilles (stratégies + budget)
 # --------------------------------------------------------------------------- #
+def centimes(x: float) -> int:
+    return int(round(float(x) * 100))
+
+
 def construire(grille: dict, strategie: str, budget: float, prix: float, poids_cotes: float) -> dict:
     P = [probas_match(m, poids_cotes) for m in grille["matchs"]]
     n = len(P)
@@ -1112,7 +1415,12 @@ def construire(grille: dict, strategie: str, budget: float, prix: float, poids_c
             surprise[i] = base[i] != max(range(3), key=lambda k: p[k])
 
     choix = [[b] for b in base]
-    max_comb = max(1, int(budget / prix + 1e-9)) if prix > 0 else 1
+    prix_c, budget_c = centimes(prix), centimes(budget)
+    max_comb = budget_c // prix_c if prix_c > 0 else 0
+    if max_comb < 1:   # P0-03 : budget inférieur au prix d'une combinaison → aucune grille possible
+        return {"P": P, "base": base, "surprise": surprise, "choix": choix,
+                "textes": ["".join(ISSUES[k] for k in c) for c in choix], "nb": 0, "cout": 0.0, "cout_c": 0,
+                "chance": 0.0, "simples": 0, "doubles": 0, "triples": 0, "impossible": True}
     couv = lambda i: sum(probs[i][k] for k in choix[i])
     nb_comb = lambda: math.prod(len(c) for c in choix)
     while True:
@@ -1136,8 +1444,8 @@ def construire(grille: dict, strategie: str, budget: float, prix: float, poids_c
     tailles = [len(c) for c in choix]
     textes = ["".join(ISSUES[k] for k in sorted(c)) for c in choix]
     return {"P": P, "base": base, "surprise": surprise, "choix": choix, "textes": textes,
-            "nb": nbc, "cout": nbc * prix, "chance": chance,
-            "simples": tailles.count(1), "doubles": tailles.count(2), "triples": tailles.count(3)}
+            "nb": nbc, "cout": nbc * prix_c / 100, "cout_c": nbc * prix_c, "chance": chance,
+            "simples": tailles.count(1), "doubles": tailles.count(2), "triples": tailles.count(3), "impossible": False}
 
 
 def chance_txt(c: float) -> str:
@@ -1204,6 +1512,7 @@ CSS = f"""
 .bx.surp {{ background: {ROUGE}; border-color: {ROUGE}; color: #fff; }}
 .bx.add {{ background: {VERT}; border-color: {VERT}; color: #fff; }}
 .bx.ok {{ outline: 3px solid #FFC107; outline-offset: 1px; box-shadow: 0 0 6px #FFC107; }}
+.lf-alerte {{ background: #FFF3CD; color: #7a5200; font-size: .72rem; padding: 4px 8px; text-align: center; }}
 .lf-cost {{ background: #263a4d; color: #fff; padding: 5px 10px; display: flex; justify-content: space-between;
   font-weight: 700; flex-wrap: wrap; gap: 2px 8px; font-size: .74rem; margin-top: 3px; }}
 .lf-leg {{ display: flex; gap: 10px; flex-wrap: wrap; font-size: .72rem; color: #555; margin: 0 0 4px; }}
@@ -1362,9 +1671,12 @@ def html_grille(g: dict, res: dict, resultats: list | None = None, choisie: bool
             f'{"🎯 " if choisie else ""}{esc(titre_grille(g))}</div>'
             f'<div class="lf-sub"><span>{esc(nb_matchs_txt(g))}</span><span>{heure}</span>'
             f'{compte_a_rebours(g.get("limite"))}</div>'
-            f'{"".join(lignes)}'
+            + (f'<div class="lf-alerte">⚠️ {esc(g["alerte"])}</div>' if g.get("alerte") else "")
+            + f'{"".join(lignes)}'
             f'<div class="lf-cost"><span>{res["simples"]} S • {res["doubles"]} D • {res["triples"]} T</span>'
-            f'<span>💶 {cout} € • {chance_txt(res["chance"])}</span></div></div>')
+            + (f'<span>⛔ Budget inférieur au prix d\'une combinaison</span>' if res.get("impossible") else
+               f'<span title="Estimation en supposant les matchs indépendants">💶 {cout} € • ≈ {chance_txt(res["chance"])}</span>')
+            + '</div></div>')
 
 
 def html_ticket(cle: str, g: dict, res: dict) -> str:
@@ -1373,8 +1685,11 @@ def html_ticket(cle: str, g: dict, res: dict) -> str:
         f'<span class="pl{" s" if res["surprise"][i] else ""}"><small>{i + 1}</small>{t}</span>'
         for i, t in enumerate(res["textes"]))
     return (f'<div class="tk" style="background:{s["couleur"]}"><h4>{s["nom"]}</h4><div class="ex">{s["ex"]}</div>'
-            f'<div class="pills">{pills}</div><div class="ft"><span>💶 {fr(res["cout"], 2).replace(",00", "")} € '
-            f'• {res["nb"]} comb.</span><span>🎯 {fr(res["chance"] * 100, 2)} %</span></div></div>')
+            f'<div class="pills">{pills}</div><div class="ft">'
+            + ('<span>⛔ Budget trop petit</span>' if res.get("impossible") else
+               f'<span>💶 {fr(res["cout"], 2).replace(",00", "")} € • {res["nb"]} comb.</span>'
+               f'<span title="Estimation sous indépendance des matchs">🎯 ≈ {fr(res["chance"] * 100, 2)} %</span>')
+            + '</div></div>')
 
 
 def html_kpis(items: list[tuple[str, str, str]]) -> str:
@@ -1391,48 +1706,81 @@ def html_ia(g: dict, res: dict) -> str:
         top = max(range(3), key=lambda k: p[k])
         v, coul = verdict(p)
         cells = "".join(f'<div class="ia-p{" top" if k == top else ""}">{round(p[k] * 100)}%</div>' for k in range(3))
-        src = " • ".join(x["sources"])
+        src = " • ".join(f"{k} {round(w * 100)} %" for k, w in x["poids"].items())
+        fb = f"Fiabilité des données {x['fiab']}/100 ({fiab_txt(x['fiab'])})"
         lignes.append(f'<div class="ia-row"><div><b>{i + 1}</b></div><div>{esc(m["dom"])} – {esc(m["ext"])}'
-                      f'<div class="ia-src">{esc(src)}</div></div>{cells}'
+                      f'<div class="ia-src">{esc(src)}</div><div class="ia-src">{esc(fb)}</div></div>{cells}'
                       f'<div class="ia-v" style="color:{coul}">{esc(v)}</div></div>')
     entete = ('<div class="ia-row" style="font-weight:800"><div>#</div><div>Match</div>'
               '<div style="text-align:center">1</div><div style="text-align:center">N</div>'
               '<div style="text-align:center">2</div><div>Avis IA</div></div>')
-    return f'<div class="ia-box">{entete}{"".join(lignes)}</div>'
+    note = ('<div class="ia-src" style="margin-top:6px">Les % sont des estimations, jamais des certitudes. '
+            'La fiabilité mesure la qualité des données, pas la chance de gagner. '
+            'La répartition des joueurs FDJ n\'entre pas dans le calcul (elle sert seulement aux Surprises).</div>')
+    return f'<div class="ia-box">{entete}{"".join(lignes)}{note}</div>'
 
 
 # --------------------------------------------------------------------------- #
 #  Fusion des informations collées dans l'onglet Consensus
 # --------------------------------------------------------------------------- #
+MARQUEURS_CATEGORIE = ("women", "woman", "feminin", "fem", "ladies", "u17", "u18", "u19", "u20", "u21", "u23",
+                      "reserve", "reserves", "ii", "b", "youth", "jeunes")
+
+
+def categorie(nom: str) -> str:
+    """Équipe première, féminine ou réserve/jeunes : deux catégories différentes ne se mélangent jamais."""
+    t = set(norm(nom).split())
+    if t & {"women", "woman", "feminin", "feminines", "fem", "ladies", "w"}:
+        return "fem"
+    if t & {"u17", "u18", "u19", "u20", "u21", "u23", "reserve", "reserves", "ii", "youth", "jeunes"}:
+        return "jeunes"
+    return "pro"
+
+
 def score_nom(a: str, b: str) -> float:
+    """Ressemblance entre deux noms d'équipe (0 à 1). Prudente : « Manchester City » ≠ « Manchester United »."""
     na, nb = norm(a), norm(b)
     if not na or not nb:
         return 0.0
+    if categorie(a) != categorie(b):
+        return 0.0
     if na == nb:
         return 1.0
-    r = difflib.SequenceMatcher(None, na, nb).ratio()
     ta = {t for t in na.split() if t not in MOTS_VIDES and not t.isdigit()}
     tb = {t for t in nb.split() if t not in MOTS_VIDES and not t.isdigit()}
-    if ta & tb:
-        r = max(r, 0.85)
-    elif any(len(x) >= 5 and len(y) >= 5 and x[:5] == y[:5] for x in ta for y in tb):
-        r = max(r, 0.8)   # « Bayonne » / « Aviron Bayonnais »
-    return r
+    if not ta or not tb:
+        return difflib.SequenceMatcher(None, na, nb).ratio() * 0.8
+    commun = ta & tb
+    if commun:
+        if ta <= tb or tb <= ta:          # « Nice » / « OGC Nice », « Mamelodi » / « Mamelodi Sundowns »
+            return 0.9
+        return 0.55                       # mot commun mais mots différents des deux côtés : ambigu
+    if any(len(x) >= 5 and len(y) >= 5 and x[:5] == y[:5] for x in ta for y in tb):
+        return 0.8                        # « Bayonne » / « Aviron Bayonnais »
+    r = difflib.SequenceMatcher(None, " ".join(sorted(ta)), " ".join(sorted(tb))).ratio()
+    return r if r >= 0.85 else r * 0.6    # fautes d'orthographe seulement
+
+
+def meilleur_unique(scores: list[tuple[float, object]], seuil: float, marge: float = 0.25):
+    """Renvoie l'objet du meilleur score seulement s'il dépasse le seuil ET distance nettement le 2e."""
+    scores = sorted(scores, key=lambda x: -x[0])
+    if not scores or scores[0][0] < seuil:
+        return None
+    if len(scores) > 1 and scores[0][0] - scores[1][0] < marge:
+        return None                       # ambigu : on ne transfère rien automatiquement
+    return scores[0][1]
 
 
 def retrouver_match(g: dict, dom: str, ext: str | None = None) -> int | None:
-    meilleur, idx = 0.0, None
+    cands = []
     for i, m in enumerate(g["matchs"]):
         if ext:
             s = score_nom(dom, m["dom"]) + score_nom(ext, m["ext"])
             s = max(s, score_nom(dom, m["ext"]) + score_nom(ext, m["dom"]) - 0.3)
-            seuil = 1.3
         else:
             s = max(score_nom(dom, m["dom"]), score_nom(dom, m["ext"]))
-            seuil = 0.8
-        if s > meilleur and s >= seuil:
-            meilleur, idx = s, i
-    return idx
+        cands.append((s, i))
+    return meilleur_unique(cands, 1.5 if ext else 0.8)
 
 
 def inverse_si_besoin(g: dict, i: int, dom: str) -> bool:
@@ -1449,7 +1797,13 @@ def ajouter_vote(m: dict, choix: str) -> None:
 
 
 def integrer_consensus(g: dict, texte: str) -> dict:
-    bilan = {"votes": 0, "cotes": 0, "repartitions": 0, "formes": 0, "grilles": 0, "inconnus": 0}
+    bilan = {"votes": 0, "cotes": 0, "repartitions": 0, "formes": 0, "grilles": 0, "inconnus": 0, "deja": 0}
+    empreinte = hashlib.sha1(re.sub(r"\s+", " ", texte.strip().lower()).encode()).hexdigest()[:16]
+    deja = g.setdefault("empreintes_consensus", [])
+    if not texte.strip() or empreinte in deja:
+        bilan["deja"] = 1 if texte.strip() else 0
+        return bilan                     # même collage une 2e fois : aucun effet (T01)
+    deja.append(empreinte)
     n = len(g["matchs"])
     touches = set()
     for ordre in lignes_ordre(texte, n):
@@ -1481,7 +1835,7 @@ def integrer_consensus(g: dict, texte: str) -> dict:
             bilan["cotes"] += 1
         if x.get("repartition"):
             r = x["repartition"]
-            m["repartition"] = [r[2], r[1], r[0]] if inv else r
+            m["repartition_cons"] = [r[2], r[1], r[0]] if inv else r   # popularité, hors calcul sportif
             bilan["repartitions"] += 1
         if x.get("choix"):
             ch = x["choix"]
@@ -1529,6 +1883,8 @@ if "donnees" not in st.session_state:
     st.session_state.donnees = charger_donnees()
 if "historique" not in st.session_state:
     st.session_state.historique = charger_historique()
+if "tickets" not in st.session_state:
+    st.session_state.tickets = charger_tickets()
 ss = st.session_state
 ss.setdefault("budget", 2)
 ss.setdefault("prix", 1.0)
@@ -1540,6 +1896,11 @@ if "synchro" not in ss:
 if "matchs_fdj" not in ss:
     with st.spinner("Récupération des matchs du jour…"):
         ss.matchs_fdj = recuperer_matchs_fdj()
+    if enrichir_grilles(ss.donnees["grilles"], ss.matchs_fdj.get("matchs", [])):
+        sauver_donnees()
+# Pronostics figés avant la clôture de chaque grille (P0-01)
+if any([figer_pronostics(g, ss.budget, ss.prix, ss.poids_cotes) for g in ss.donnees["grilles"]]):
+    sauver_donnees()
 if "grille_choisie" not in ss or not grille_par_id(ss.get("grille_choisie")):
     grilles = ss.donnees["grilles"]
     ss.grille_choisie = grilles[0]["id"] if grilles else None
@@ -1555,26 +1916,52 @@ with st.sidebar:
         ss.pop("matchs_fdj", None)
         ss.donnees = charger_donnees()
         ss.historique = charger_historique()
+        ss.tickets = charger_tickets()
         ss.pop("synchro", None)
         st.rerun()
     with st.expander("⚙️ Réglages — clique pour voir", expanded=False):
         ss.prix = st.number_input("Prix d'une combinaison (€)", 0.1, 10.0, float(ss.prix), 0.1)
         ss.poids_cotes = st.slider("Poids des cotes dans le calcul", 0.2, 0.9, float(ss.poids_cotes), 0.05,
                                    help="Plus haut = le robot suit davantage les bookmakers.")
+        st.markdown("**💶 Mes plafonds (suivi de mes vrais tickets)**")
+        rg = reglages()
+        dep = depenses_c()
+        for per, cle in (("jour", "plafond_jour_c"), ("semaine", "plafond_semaine_c"), ("mois", "plafond_mois_c")):
+            val = st.number_input(f"Plafond par {per} (€)", 0, 10000, int(rg[cle] // 100), 1, key=f"pl_{per}",
+                                  help="0 = suivi réel désactivé. Baisse : immédiate. Hausse : après 24 h.")
+            cible, attente = centimes(val), rg["en_attente"].get(cle)
+            if cible != rg[cle] and not (attente and attente[0] == cible):
+                ss[f"msg_pl_{per}"] = modifier_plafond(cle, cible)
+                sauver_donnees()
+            elif cible == rg[cle] and attente:
+                rg["en_attente"].pop(cle, None)
+                sauver_donnees()
+            if ss.get(f"msg_pl_{per}"):
+                st.caption("➡️ " + ss.pop(f"msg_pl_{per}"))
+            st.caption(f"Joué ce {per} : {fr(dep[per] / 100, 2)} € / {fr(rg[cle] / 100, 2)} €"
+                       + (f" • hausse en attente : {fr(rg['en_attente'][cle][0] / 100, 2)} €" if cle in rg["en_attente"] else ""))
+        pause = st.toggle("⏸️ Mode pause (aucun ticket réel)", value=bool(rg["pause"]))
+        if pause != rg["pause"]:
+            rg["pause"] = pause
+            sauver_donnees()
+        st.divider()
         noms = {g["id"]: f'{titre_grille(g)} ({nb_matchs_txt(g)})' for g in ss.donnees["grilles"]}
         if noms:
             a_suppr = st.selectbox("Supprimer une grille", list(noms), format_func=lambda k: noms[k])
-            if st.button("🗑️ Supprimer cette grille"):
+            sur = st.checkbox("Je confirme la suppression", key="conf_suppr")
+            if st.button("🗑️ Supprimer cette grille", disabled=not sur):
                 ss.donnees["grilles"] = [g for g in ss.donnees["grilles"] if g["id"] != a_suppr]
                 sauver_donnees()
                 st.rerun()
         st.caption("Joueurs Info Service : 09 74 75 13 13")
 
 # ----- Hero + bandeau date -----
-st.markdown(f'<div class="hero"><div><h1>⚽ Kamusona SmartProno</h1>'
+st.markdown(f'<div class="hero"><div><h1>⚽ Kamusona SmartProno <span style="font-size:.6em;opacity:.85">V2 PRO</span></h1>'
             f'<p>Grilles du jour • le robot coche les gagnants • {SIGNATURE}</p></div>'
             f'<span class="ia-pill">🤖 IA incluse</span></div>', unsafe_allow_html=True)
 bandeau_date(jour)
+if ss.get("erreur_stockage"):
+    st.error("💾 " + ss["erreur_stockage"])
 
 onglets = st.tabs(["⚽ Grilles du jour", "🏟️ Matchs du jour", "🧠 Consensus", "🏁 Résultats", "📊 Bilan"])
 
@@ -1722,6 +2109,37 @@ with onglets[0]:
             st.code(f"{titre_grille(g)} — {STRATEGIES[choix_s]['nom']}\n{texte_t}\nCoût : "
                     f"{fr(tous[choix_s]['cout'], 2)} €", language=None)
 
+        # ----- Ticket réellement joué (saisie manuelle, jamais de mise automatique) -----
+        st.markdown("**✅ J'ai joué un de ces tickets au tabac**")
+        joue_s = st.radio("Ticket joué", list(STRATEGIES), horizontal=True, key="strat_joue",
+                          format_func=lambda k: STRATEGIES[k]["nom"], label_visibility="collapsed")
+        rj = tous[joue_s]
+        raison = controle_ticket(rj["cout_c"])
+        if grille_fermee(g):
+            raison = "La validation de cette grille est fermée."
+        elif not g.get("limite"):
+            raison = "Cette grille n'a pas encore d'heure limite officielle."
+        deja_t = ss.tickets[ss.tickets["grille_id"] == g["id"]] if len(ss.tickets) else ss.tickets
+        if st.button(f"✅ J'ai joué ce ticket — {fr(rj['cout'], 2)} €", type="primary", disabled=raison is not None,
+                     key="btn_joue"):
+            ligne = {"ticket_id": uuid.uuid4().hex[:12], "cree": maintenant().isoformat(), "grille_id": g["id"],
+                     "grille_officielle": g.get("nom", ""), "grille": titre_grille(g), "type": nb_matchs_txt(g),
+                     "strategie": joue_s, "selections": "|".join(rj["textes"]), "nb_comb": str(rj["nb"]),
+                     "prix_c": str(centimes(ss.prix)), "mise_c": str(rj["cout_c"]),
+                     "snapshot_version": str((g.get("snapshot") or {}).get("version", "")),
+                     "gain_c": "", "gain_source": ""}
+            ss.tickets = pd.concat([ss.tickets, pd.DataFrame([ligne], dtype=str)], ignore_index=True)
+            if sauver_tickets():
+                ss["msg_ticket"] = f"✅ Ticket enregistré ({fr(rj['cout'], 2)} €). Pense à télécharger ton historique."
+            st.rerun()
+        if raison:
+            st.caption(f"ℹ️ {raison}")
+        if ss.get("msg_ticket"):
+            st.success(ss.pop("msg_ticket"))
+        if len(deja_t):
+            st.caption(f"🎟️ {len(deja_t)} ticket(s) déjà enregistré(s) sur cette grille, "
+                       f"{fr(deja_t['mise_c'].astype(int).sum() / 100, 2)} € au total.")
+
     with st.expander("📖 Mode d'emploi — clique pour lire"):
         st.markdown(
             "- **Toutes les grilles d'un coup** : sur Pronosoft, menu Loto Foot → Pronostics, copie toute la page, "
@@ -1810,16 +2228,20 @@ with onglets[2]:
         if cc1.button("🧠 Ajouter au consensus", type="primary"):
             b = integrer_consensus(g, txt)
             sauver_donnees()
-            morceaux = [f"{v} {k}" for k, v in b.items() if v and k != "inconnus"]
+            morceaux = [f"{v} {k}" for k, v in b.items() if v and k not in ("inconnus", "deja")]
             if morceaux:
                 st.success("✅ Ajouté : " + ", ".join(morceaux))
             else:
                 st.warning("Rien reconnu. Regarde les exemples dans « Ce que tu peux coller ».")
+            if b["deja"]:
+                st.info("Ce texte a déjà été ajouté : il n'est pas compté deux fois.")
             if b["inconnus"]:
-                st.caption(f"{b['inconnus']} match(s) collé(s) ne sont pas dans cette grille.")
+                st.caption(f"{b['inconnus']} match(s) non reconnu(s) ou ambigu(s) : rien n'a été transféré pour eux.")
         if cc2.button("♻️ Vider le consensus"):
             for m in g["matchs"]:
-                m.update(votes=[0.0, 0.0, 0.0], sources=0, repartition=None, forme_dom=None, forme_ext=None)
+                m.update(votes=[0.0, 0.0, 0.0], sources=0, repartition_cons=None, forme_dom=None, forme_ext=None,
+                         cotes=None)       # les données FDJ (répartition, cotes FDJ) restent
+            g["empreintes_consensus"] = []
             sauver_donnees()
             st.rerun()
 
@@ -1878,13 +2300,26 @@ with onglets[3]:
             nb_finis = maj_resultats_auto(g)
         resultats = g.get("resultats") or [None] * len(g["matchs"])
         rapport = rapports_fdj().get(g.get("nom", ""))
-        tous = {k: construire(g, k, ss.budget, ss.prix, ss.poids_cotes) for k in STRATEGIES}
+        snap = g.get("snapshot")
+        tous = {k: res_depuis_snapshot(g, k) for k in STRATEGIES}
+        verifiable = all(tous.values())
+        if not verifiable:
+            tous = {k: construire(g, k, ss.budget, ss.prix, ss.poids_cotes) for k in STRATEGIES}
+            st.warning("⚠️ Aucun pronostic n'a été figé avant la clôture de cette grille : la comparaison ci-dessous "
+                       "est une simulation actuelle, **non vérifiable**, et n'est pas comptée dans le Bilan.")
+        elif grille_fermee(g):
+            d_snap = dt.datetime.fromisoformat(snap["cree"])
+            st.caption(f"🔒 Pronostics figés le {d_snap:%d/%m à %Hh%M} (version {snap['version']}, budget "
+                       f"{snap['budget']} €) : ce sont eux qui sont comparés aux résultats.")
+        else:
+            st.caption("⏳ Grille encore ouverte : les pronostics peuvent encore changer jusqu'à la clôture.")
         kpis = [(f"{nb_finis}/{len(g['matchs'])}", "matchs terminés", NUIT)]
         for k, r in tous.items():
             justes = sum(1 for i, t in enumerate(r["textes"]) if resultats[i] and resultats[i] in t)
             kpis.append((f"{justes}/{nb_finis}" if nb_finis else "—", STRATEGIES[k]["nom"], STRATEGIES[k]["couleur"]))
         if rapport:
-            kpis.append((rapport.split(" : ", 1)[1].split(" (")[0], f"Rapport FDJ {rapport.split(' : ')[0]}", ORANGE))
+            kpis.append((rapport["texte"].split(" : ", 1)[1].split(" (")[0],
+                         f"Rapport FDJ rang 1 ({rapport['texte'].split(' : ')[0]})", ORANGE))
         st.markdown(html_kpis(kpis), unsafe_allow_html=True)
         voir = st.radio("Voir", list(STRATEGIES), horizontal=True, key="strat_res",
                         format_func=lambda k: STRATEGIES[k]["nom"], label_visibility="collapsed")
@@ -1895,25 +2330,10 @@ with onglets[3]:
                     unsafe_allow_html=True)
         if nb_finis < len(g["matchs"]):
             st.caption(f"⏳ {len(g['matchs']) - nb_finis} match(s) pas encore joué(s) : la grille se complète toute "
-                       "seule au fil des jours (clique 🔄 Actualiser).")
-
-        if nb_finis and st.button("💾 Enregistrer", type="primary"):
-            h = ss.historique
-            h = h[h["grille_id"] != g["id"]] if len(h) else h
-            lignes_h = []
-            for k, r in tous.items():
-                for i, m in enumerate(g["matchs"]):
-                    if not resultats[i]:
-                        continue
-                    lignes_h.append({
-                        "date": g["jour"], "grille_id": g["id"], "grille": titre_grille(g), "type": nb_matchs_txt(g),
-                        "strategie": k, "budget": ss.budget, "cout": fr(r["cout"], 2), "num": i + 1,
-                        "match": f'{m["dom"]} - {m["ext"]}', "choix": r["textes"][i],
-                        "score": (g.get("scores") or [None] * len(g["matchs"]))[i] or "",
-                        "resultat": resultats[i], "juste": int(resultats[i] in r["textes"][i])})
-            ss.historique = pd.concat([h, pd.DataFrame(lignes_h, dtype=str)], ignore_index=True)
-            sauver_historique()
-            st.success("💾 Enregistré dans ton historique. Pense à le télécharger !")
+                       "seule au fil des jours (clique 🔄 Actualiser). Une grille n'est « parfaite » que lorsque "
+                       "tous ses matchs sont joués.")
+        if g.get("resultats_source") == "manuel":
+            st.caption("✍️ Certains résultats ont été saisis à la main (source : manuel).")
 
         # ----- 2e ligne : résultat d'un match -----
         section("⚽ Résultat d'un match")
@@ -1960,59 +2380,175 @@ with onglets[3]:
             if st.button("🔎 Comparer avec mes grilles"):
                 r, sc, nb = lire_resultats(g, txt_r)
                 if nb:
-                    g["resultats"], g["scores"] = r, sc
+                    g["resultats"], g["scores"], g["resultats_source"] = r, sc, "manuel"
                     sauver_donnees()
                     st.success(f"✅ {nb} résultat(s) lus.")
                     st.rerun()
                 else:
                     st.warning("Aucun score reconnu. Exemple : Nice - Toulouse 2-1")
-        h = ss.historique
-        st.download_button("⬇️ Télécharger mon historique (.csv)", h.to_csv(sep=";", index=False).encode("utf-8-sig"),
-                           file_name="kamusona_smartprono_historique.csv", mime="text/csv", type="primary")
+        st.download_button("⬇️ Télécharger mon historique (.csv)", tickets_csv(ss.tickets).encode("utf-8-sig"),
+                           file_name=f"kamusona_smartprono_tickets_{maintenant():%Y%m%d}.csv", mime="text/csv",
+                           type="primary", key="dl_res")
         with st.expander("📂 Recharger mon historique — clique pour ouvrir"):
-            f = st.file_uploader("Fichier .csv téléchargé avant", type=["csv"])
+            f = st.file_uploader("Fichier .csv de tickets téléchargé avant", type=["csv"], key="up_res")
             if f is not None and st.button("📥 Recharger ce fichier"):
-                try:
-                    brut = f.getvalue().decode("utf-8-sig")
-                    nouv = pd.read_csv(io.StringIO(brut), sep=";", dtype=str)
-                    tout = pd.concat([ss.historique, nouv], ignore_index=True)
-                    ss.historique = tout.drop_duplicates(subset=["grille_id", "strategie", "num"], keep="last")
-                    sauver_historique()
-                    st.success(f"✅ Historique rechargé ({len(ss.historique)} lignes).")
-                except Exception:
-                    st.error("Fichier illisible : prends bien le .csv téléchargé depuis l'appli.")
-        if len(h):
-            with st.expander(f"📜 Historique détaillé ({len(h)} lignes) — clique pour voir"):
-                st.dataframe(h, width="stretch", hide_index=True)
+                rep = importer_tickets(f.getvalue().decode("utf-8-sig", errors="replace"))
+                if rep["erreur"]:
+                    st.error(f"Fichier refusé : {rep['erreur']}.")
+                else:
+                    st.success(f"✅ {rep['ok']} ticket(s) ajouté(s) • {rep['doublon']} déjà présent(s) • "
+                               f"{rep['rejet']} ligne(s) rejetée(s).")
 
 # =========================== Onglet 5 : Bilan =========================== #
+def eur(c) -> str:
+    return "—" if c is None else f"{fr(c / 100, 2)} €"
+
+
 with onglets[4]:
-    section("📊 Bilan de réussite")
-    h = ss.historique
-    if not len(h):
-        st.info("Pas encore de résultats enregistrés. Va dans l'onglet 🏁 Résultats puis clique 💾 Enregistrer.")
+    rapports = rapports_fdj()
+
+    # ----------------------------- 1) Réel : tickets confirmés ----------------------------- #
+    section("💶 Mes vrais tickets")
+    t = ss.tickets
+    if not len(t):
+        st.info("Aucun ticket réel pour l'instant. Sous ta grille (onglet ⚽), clique « ✅ J'ai joué ce ticket ».")
     else:
-        h = h.copy()
-        h["juste"] = pd.to_numeric(h["juste"], errors="coerce").fillna(0).astype(int)
-        nb_grilles = h["grille_id"].nunique()
-        st.markdown(html_kpis([(str(nb_grilles), "grilles suivies", NUIT),
-                               (str(h[h["strategie"] == "logique"].shape[0]), "matchs comptés", BLEU)]),
-                    unsafe_allow_html=True)
-        kp = []
-        for k, s in STRATEGIES.items():
-            d = h[h["strategie"] == k]
-            if not len(d):
+        lignes_b = []
+        for _, r in t.iterrows():
+            rr = r.to_dict()
+            reg = regler_ticket(rr, grille_par_id(rr["grille_id"]), rapports)
+            lignes_b.append({"ticket_id": rr["ticket_id"], "date": rr["cree"][:10], "mois": rr["cree"][:7],
+                             "grille": rr["grille"], "type": rr["type"],
+                             "strategie": STRATEGIES.get(rr["strategie"], {"nom": rr["strategie"]})["nom"],
+                             "mise_c": int(rr["mise_c"]), "gain_c": reg["gain_c"], "statut": reg["statut"],
+                             "justes": f"{reg['justes']}/{reg['n']}" + ("" if reg["complet"] else f" ({reg['regles']} joués)"),
+                             "source": reg["source"]})
+        b = pd.DataFrame(lignes_b)
+        regles_b = b[b["gain_c"].notna()].copy()
+        mises_tot = int(b["mise_c"].sum())
+        attente = int(b[b["gain_c"].isna()]["mise_c"].sum())
+        mises_r = int(regles_b["mise_c"].sum()) if len(regles_b) else 0
+        gains_r = int(regles_b["gain_c"].astype(int).sum()) if len(regles_b) else 0
+        net = gains_r - mises_r
+        roi = f"{'+' if net >= 0 else ''}{fr(100 * net / mises_r, 1)} %" if mises_r else "—"
+        dd = 0
+        if len(regles_b):
+            regles_b = regles_b.sort_values("date")
+            regles_b["net_c"] = regles_b["gain_c"].astype(int) - regles_b["mise_c"]
+            cumul, haut = 0, 0
+            for v in regles_b["net_c"]:
+                cumul += v
+                haut = max(haut, cumul)
+                dd = max(dd, haut - cumul)
+        st.markdown(html_kpis([
+            (str(len(b)), "tickets joués", NUIT), (eur(mises_tot), "mises totales", BLEU),
+            (eur(gains_r), "gains réglés", VERT), (eur(net), "bilan net (réglés)", VERT if net >= 0 else ROUGE),
+            (roi, "ROI (tickets réglés)", ORANGE), (eur(dd), "plus forte baisse", VIOLET),
+            (eur(attente), "mises en attente", "#607080"),
+        ]), unsafe_allow_html=True)
+        if len(regles_b):
+            courbe = regles_b.groupby("date")["net_c"].sum().cumsum() / 100
+            st.line_chart(courbe.rename("Bilan net cumulé (€)"), height=220)
+        st.caption("Le ROI ne compte que les tickets dont le gain est connu. Un gain inconnu n'est jamais compté 0 €.")
+
+        a_regler = b[b["statut"].isin(["à régler", "parfait — gain à confirmer"])]
+        if len(a_regler):
+            with st.expander(f"✍️ Tickets à régler ({len(a_regler)}) — clique pour ouvrir", expanded=True):
+                for _, r in a_regler.iterrows():
+                    st.markdown(f"**{r['grille']}** • {r['strategie']} • mise {eur(r['mise_c'])} • {r['justes']} justes")
+                    c1, c2, c3 = st.columns([1.2, 1, 1])
+                    gain = c1.number_input("Gain reçu (€)", 0.0, 1_000_000.0, 0.0, 0.5, key=f"g_{r['ticket_id']}",
+                                           label_visibility="collapsed")
+                    if c2.button("💶 Valider le gain", key=f"vg_{r['ticket_id']}"):
+                        idx = ss.tickets.index[ss.tickets["ticket_id"] == r["ticket_id"]]
+                        ss.tickets.loc[idx, ["gain_c", "gain_source"]] = [str(centimes(gain)), "saisi à la main"]
+                        sauver_tickets()
+                        st.rerun()
+                    if c3.button("❌ Perdu (0 €)", key=f"p_{r['ticket_id']}"):
+                        idx = ss.tickets.index[ss.tickets["ticket_id"] == r["ticket_id"]]
+                        ss.tickets.loc[idx, ["gain_c", "gain_source"]] = ["0", "perdant (saisi)"]
+                        sauver_tickets()
+                        st.rerun()
+
+        def tableau(par: str) -> pd.DataFrame:
+            if not len(regles_b):
+                return pd.DataFrame()
+            gtab = regles_b.groupby(par).agg(tickets=("ticket_id", "count"), mises=("mise_c", "sum"),
+                                             gains=("gain_c", lambda x: x.astype(int).sum()))
+            gtab["net"] = gtab["gains"] - gtab["mises"]
+            gtab["ROI %"] = (100 * gtab["net"] / gtab["mises"]).round(1)
+            for c in ("mises", "gains", "net"):
+                gtab[c] = (gtab[c] / 100).round(2)
+            return gtab.reset_index()
+
+        with st.expander("📅 Mensuel — clique pour voir"):
+            st.dataframe(tableau("mois"), width="stretch", hide_index=True)
+        with st.expander("🎯 Par stratégie — clique pour voir"):
+            st.dataframe(tableau("strategie"), width="stretch", hide_index=True)
+        with st.expander("🔢 Par type de grille — clique pour voir"):
+            st.dataframe(tableau("type"), width="stretch", hide_index=True)
+        with st.expander(f"📜 Tous mes tickets ({len(b)}) — clique pour voir"):
+            vue = b[["date", "grille", "strategie", "justes", "statut", "mise_c", "gain_c", "source"]].copy()
+            vue["mise"] = vue["mise_c"].map(eur)
+            vue["gain"] = vue["gain_c"].map(lambda c: eur(None if pd.isna(c) else int(c)))
+            st.dataframe(vue.drop(columns=["mise_c", "gain_c"]), width="stretch", hide_index=True)
+    st.download_button("⬇️ Télécharger mon historique (.csv)", tickets_csv(ss.tickets).encode("utf-8-sig"),
+                       file_name=f"kamusona_smartprono_tickets_{maintenant():%Y%m%d}.csv", mime="text/csv",
+                       type="primary", key="dl_bilan")
+
+    # ----------------------------- 2) Simulations du robot ----------------------------- #
+    section("🧪 Simulations du robot (pronostics figés avant la clôture)")
+    stats = {k: {"justes": 0, "regles": 0, "completes": 0, "parfaites": 0} for k in STRATEGIES}
+    brier, top1, n_p = 0.0, 0, 0
+    nb_grilles_s = 0
+    for g in ss.donnees["grilles"]:
+        snap = g.get("snapshot")
+        res_g = g.get("resultats")
+        if not (snap and res_g and grille_fermee(g)) or len(snap.get("p", [])) != len(g["matchs"]):
+            continue
+        if not any(res_g):
+            continue
+        nb_grilles_s += 1
+        complet = all(res_g)
+        for k in STRATEGIES:
+            textes = snap["strategies"][k]["textes"]
+            j = sum(1 for i, x in enumerate(res_g) if x and x in textes[i])
+            stats[k]["justes"] += j
+            stats[k]["regles"] += sum(1 for x in res_g if x)
+            if complet:
+                stats[k]["completes"] += 1
+                stats[k]["parfaites"] += int(j == len(res_g))
+        for i, x in enumerate(res_g):
+            if not x:
                 continue
-            taux = d["juste"].mean() * 100
-            par_g = d.groupby("grille_id")["juste"].agg(["sum", "count"])
-            parfaites = int((par_g["sum"] == par_g["count"]).sum())
-            kp.append((f"{fr(taux, 0)} %", f"{s['nom']} • matchs justes", s["couleur"]))
-            kp.append((str(parfaites), f"{s['nom']} • grilles 100 % justes", s["couleur"]))
+            p = snap["p"][i]
+            y = [1.0 if ISSUES[k] == x else 0.0 for k in range(3)]
+            brier += sum((p[k] - y[k]) ** 2 for k in range(3))
+            top1 += int(ISSUES[max(range(3), key=lambda k: (p[k], -k))] == x)
+            n_p += 1
+    if not nb_grilles_s:
+        st.info("Pas encore de grille fermée avec des résultats. Les pronostics sont figés automatiquement avant "
+                "chaque clôture, puis comparés ici aux vrais résultats.")
+    else:
+        kp = []
+        for k, s_ in STRATEGIES.items():
+            d = stats[k]
+            taux = 100 * d["justes"] / d["regles"] if d["regles"] else 0
+            kp.append((f"{fr(taux, 0)} %", f"{s_['nom']} • matchs justes ({d['regles']})", s_["couleur"]))
+            kp.append((f"{d['parfaites']}/{d['completes']}", f"{s_['nom']} • grilles parfaites", s_["couleur"]))
         st.markdown(html_kpis(kp), unsafe_allow_html=True)
-        with st.expander("📋 Détail par grille — clique pour voir"):
-            t = h.groupby(["date", "grille", "strategie"])["juste"].agg(["sum", "count"]).reset_index()
-            t["score"] = t["sum"].astype(str) + "/" + t["count"].astype(str)
-            t["strategie"] = t["strategie"].map(lambda k: STRATEGIES.get(k, {"nom": k})["nom"])
-            st.dataframe(t[["date", "grille", "strategie", "score"]], width="stretch", hide_index=True)
+        st.markdown(html_kpis([
+            (f"{fr(100 * top1 / n_p, 0)} %", f"issue la plus probable juste ({n_p} matchs)", NUIT),
+            (fr(brier / n_p, 3), "score de Brier (plus bas = mieux, hasard ≈ 0,667)", BLEU),
+        ]), unsafe_allow_html=True)
+        if n_p < 30:
+            st.caption(f"⚠️ Petit échantillon ({n_p} matchs) : ces chiffres peuvent beaucoup varier.")
+        st.caption("Simulations = ce que le robot avait figé avant chaque clôture. Ce n'est pas de l'argent réel "
+                   "et un bon taux passé ne garantit pas les résultats futurs.")
+
+    if len(ss.historique):
+        with st.expander("🗄️ Ancien historique V1 (non vérifiable) — clique pour voir"):
+            st.caption("Enregistré sans pronostic figé avant les matchs : conservé pour mémoire, exclu des mesures.")
+            st.dataframe(ss.historique, width="stretch", hide_index=True)
 
 st.markdown(f'<div class="foot">© 2026 {SIGNATURE} — Tous droits réservés.</div>', unsafe_allow_html=True)
